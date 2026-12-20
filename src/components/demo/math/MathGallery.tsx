@@ -72,6 +72,7 @@ export function MathGallery() {
     document.getElementById(`math-tab-${next.id}`)?.focus()
   }
 
+  const attachOrbit = useCallback((node: SVGPolylineElement | null) => fractal.attachOrbit(node), [fractal])
   const inset = exhibit === fractal ? fractal.getInset() : null
 
   return (
@@ -96,9 +97,26 @@ export function MathGallery() {
         <ExhibitHost manager={manager} exhibit={exhibit} corner={corner} />
 
         <div className="math-overlay" key={exhibit.id}>
+          {exhibit === fractal && (
+            <svg width="100%" height="100%" aria-hidden="true">
+              <defs>
+                <marker id="math-step" markerWidth="4" markerHeight="4" refX="2" refY="2">
+                  <circle cx="2" cy="2" r="1.7" fill="var(--demo-white)" />
+                </marker>
+              </defs>
+              <polyline
+                ref={attachOrbit}
+                fill="none"
+                stroke="var(--demo-bone)"
+                strokeOpacity="0.65"
+                markerMid="url(#math-step)"
+                markerEnd="url(#math-step)"
+              />
+            </svg>
+          )}
           {inset && (
             <div className="math-inset" style={{ left: inset.x, top: inset.y, width: inset.width, height: inset.height }}>
-              <p>The Julia set for this point. Select it to step inside.</p>
+              <p>Open this Julia set</p>
             </div>
           )}
           {exhibit === sorting && <SortingPanels exhibit={sorting} />}
@@ -128,7 +146,9 @@ export function MathGallery() {
           <p>
             Take a point c. Start at zero, square it, add c, and repeat. If the result stays small forever, c is in the
             set and is drawn black. Otherwise the colour is how many steps it took to escape. Your graphics card does
-            this for every pixel on every frame, in 32-bit floats, which run out of digits near 100,000x zoom. With the
+            this for every pixel on every frame, in 32-bit floats, which run out of digits near 100,000x zoom.
+            In smooth mode the bright contours connect equal escape times. The line traces up to 48 steps from
+            zero for the point you choose, stopping when it escapes or leaves the screen. With the
             picture focused, the arrow keys pan and + and - zoom.
           </p>
           <p>

@@ -255,7 +255,7 @@ export function DemoShell({ children }: { children: ReactNode }) {
 
         {pausable && paused && !unavailable && (
           <button type="button" className="demo-play" onClick={() => setPaused(false)}>
-            Paused. Play
+            <span>Paused. </span>Play
           </button>
         )}
 

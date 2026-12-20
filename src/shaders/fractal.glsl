@@ -66,16 +66,27 @@ void main() {
     z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
   }
 
-  // Points that never escape are in the set
+  // Draw contours of equal escape time. Measure spacing in screen pixels
+  // so the fine lines disappear before they alias along the coastline.
+  float count = float(n);
+  if (u_smooth == 1) count += 1.0 - log2(0.5 * log2(max(dot(z, z), BAILOUT)));
+  float spacing = max(fwidth(count), 0.0001);
+  float d = abs(fract(count + 0.5) - 0.5) / spacing;
+  float fine = abs(fract(count * 5.0 + 0.5) - 0.5) / (5.0 * spacing);
+
   if (n >= u_iterations) {
     outColor = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
 
-  float count = float(n);
-  // Fractional escape count, which removes the bands between whole steps
-  if (u_smooth == 1) count += 1.0 - log2(0.5 * log2(dot(z, z)));
-  // The first few steps are spent far from the set, so the shading eases in
   float x = max(count, 0.0);
-  outColor = vec4(palette(sqrt(x / float(u_iterations)) * x / (x + 4.0)), 1.0);
+  float tone = sqrt(x / float(u_iterations)) * x / (x + 4.0);
+  if (u_smooth == 1) {
+    float line = (1.0 - smoothstep(0.2, 1.3, d)) * (1.0 - smoothstep(0.08, 0.35, spacing));
+    float hatch = (1.0 - smoothstep(0.0, 1.0, fine)) * (1.0 - smoothstep(0.01, 0.07, spacing));
+    float light = smoothstep(0.5, 4.0, x);
+    tone = tone * (1.1 + 0.65 * cos(6.2831853 * count) * (1.0 - smoothstep(0.05, 0.5, spacing)))
+         + light * (0.25 * line + 0.07 * hatch);
+  }
+  outColor = vec4(palette(tone), 1.0);
 }

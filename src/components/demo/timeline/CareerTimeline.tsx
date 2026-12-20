@@ -179,7 +179,7 @@ export function CareerTimeline() {
           </div>
         }>
         <div className="timeline-lede">
-          {gl === false && ledger}
+          {ledger}
           {tech ? (
             <p role="status">
               Showing the roles that used {tech}.{' '}

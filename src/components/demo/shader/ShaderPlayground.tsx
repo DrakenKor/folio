@@ -44,7 +44,7 @@ const PRESETS: Preset[] = [
   {
     id: 'constellation',
     name: 'Constellation',
-    description: 'White diamonds drifting up a black field, with thin lines joining the ones that are close.',
+    description: 'Drifting diamonds linked by fine lines. Drag the eclipse to bend the stars around it.',
     source: constellation,
     file: 'src/shaders/constellation.glsl'
   },

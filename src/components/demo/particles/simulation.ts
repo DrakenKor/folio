@@ -111,16 +111,23 @@ export function createSimulation(gl: WebGL2RenderingContext) {
     homesBuffer = seedBuffer = null
   }
 
-  // Deletes the old pair and makes a new one: points start spread across the stage
-  const setCount = (next: number) => {
+  // Start in a tilted, rippled vortex with a diffuse outer halo.
+  const setCount = (next: number, fit: number, center: [number, number]) => {
     release()
     count = next
     read = 0
     const initial = new Float32Array(count * 4)
     const seeds = new Float32Array(count)
     for (let n = 0; n < count; n++) {
-      initial[n * 4] = (Math.random() * 2 - 1) * 1.5
-      initial[n * 4 + 1] = Math.random() * 2 - 1
+      const angle = Math.random() * Math.PI * 2
+      const band = Math.random()
+      const radius = fit * (0.58 + band + (Math.random() - 0.5) ** 3 * 4)
+      const x = radius * Math.cos(angle)
+      const y = radius * (0.46 * Math.sin(angle) + 0.21 * Math.sin(3 * angle + 6 * band))
+      initial[n * 4] = center[0] + x
+      initial[n * 4 + 1] = center[1] + y + 0.28 * x
+      initial[n * 4 + 2] = -y
+      initial[n * 4 + 3] = 0.5 * x
       seeds[n] = Math.random()
     }
     state = [buffer(initial, gl.DYNAMIC_COPY), buffer(count * STRIDE, gl.DYNAMIC_COPY)]

@@ -11,7 +11,7 @@ import { verdict } from '@/lib/bench'
 import { FilterId, filterCall } from '@/lib/image-filters'
 import type { Engine } from '@/lib/image.worker'
 import { KernelGrid, KernelState, kernelOf } from './KernelGrid'
-import { Seam } from './Seam'
+import { Seam, lensSize } from './Seam'
 import { Sweep } from './Sweep'
 import { ImageClient, MAX_EDGE, PREVIEW_EDGE, Rect, RunResult, WorkerStatus, decode, edgeSize, fit, readPixels, testChart } from './pipeline'
 import './image.css'
@@ -24,6 +24,19 @@ interface Display {
   // The original is owned by a camera frame; samples and uploads are shared
   ownsOrig: boolean
   filt: ImageBitmap | null
+}
+
+function drawSplit(ctx: CanvasRenderingContext2D, d: Display, x: number, y: number, w: number, h: number, cut: number) {
+  const paint = (bitmap: ImageBitmap, left: number, width: number) => {
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(left, y, width, h)
+    ctx.clip()
+    ctx.drawImage(bitmap, x, y, w, h)
+    ctx.restore()
+  }
+  paint(d.orig, x, d.filt ? cut - x : w)
+  if (d.filt) paint(d.filt, cut, x + w - cut)
 }
 
 interface Stats {
@@ -141,7 +154,8 @@ export function ImageFilters() {
   const fileRef = useRef<HTMLInputElement>(null)
   const client = useRef<ImageClient | null>(null)
   const display = useRef<Display | null>(null)
-  const seam = useRef(0.5)
+  const lens = useRef<HTMLCanvasElement>(null)
+  const seam = useRef({ x: 0.5, y: 0.5 })
   const dragging = useRef(false)
   const previous = useRef<Source>('portrait')
   const shown = useRef(0)
@@ -160,7 +174,7 @@ export function ImageFilters() {
     [filter, amounts, grid]
   )
 
-  // Both bitmaps are drawn clipped at the seam: dragging costs one drawImage pair
+  // The stage and lens share the same bitmaps. Dragging never reruns a filter.
   const draw = (frame: { width: number; height: number; cssWidth: number; cssHeight: number; ratio: number }) => {
     const ctx = canvasRef.current?.getContext('2d')
     const d = display.current
@@ -169,21 +183,18 @@ export function ImageFilters() {
     if (!d) return
     const r = fit(layoutBox(frame.cssWidth, frame.cssHeight, phoneRef.current), d.orig.width, d.orig.height)
     const [x, y, w, h] = [r.x, r.y, r.w, r.h].map(v => v * frame.ratio)
-    const cut = Math.round(x + seam.current * w)
     ctx.imageSmoothingQuality = 'high'
-    ctx.save()
-    ctx.beginPath()
-    ctx.rect(x, y, d.filt ? cut - x : w, h)
-    ctx.clip()
-    ctx.drawImage(d.orig, x, y, w, h)
-    ctx.restore()
-    if (d.filt) {
-      ctx.save()
-      ctx.beginPath()
-      ctx.rect(cut, y, x + w - cut, h)
-      ctx.clip()
-      ctx.drawImage(d.filt, x, y, w, h)
-      ctx.restore()
+    drawSplit(ctx, d, x, y, w, h, Math.round(x + seam.current.x * w))
+
+    const detail = lens.current?.getContext('2d')
+    const size = lensSize(r)
+    if (detail && size) {
+      const side = detail.canvas.width
+      const scale = (3 * side) / size
+      const left = side / 2 - seam.current.x * r.w * scale
+      const top = side / 2 - seam.current.y * r.h * scale
+      detail.clearRect(0, 0, side, side)
+      drawSplit(detail, d, left, top, r.w * scale, r.h * scale, side / 2)
     }
     stage.ready()
   }
@@ -551,8 +562,8 @@ export function ImageFilters() {
           aria-label={`${ALT[source]}. The original is left of the seam and the filtered image is right of it.`}
         />
         {loadFailed && !bitmap && <p className="image-empty">{EMPTY}</p>}
-        <Seam rect={rect} active={seamActive} reducedMotion={reducedMotion} onChange={position => {
-          seam.current = position
+        <Seam lens={lens} rect={rect} active={seamActive} reducedMotion={reducedMotion} onChange={(x, y) => {
+          seam.current = { x, y }
           redraw()
         }} />
         <div className="image-strip demo-chrome" role="group" aria-label="Filter">
@@ -575,7 +586,9 @@ export function ImageFilters() {
       <Notes slug="image">
         <NotesSection title="What you are looking at">
           <p>
-            A photograph and the same photograph after a filter, split by a line you can drag. The filter runs twice, once in Rust compiled to
+            Drag across the photograph to compare the original on the left with the filter on the right.
+            Drag up or down to inspect the detail under the diamond at 3×.
+            The filter runs twice, once in Rust compiled to
             WebAssembly and once in JavaScript, on identical pixels. The default image is the graphic portrait from the home page: black and cream
             swirls shaped into a bearded face.
           </p>

@@ -94,6 +94,13 @@ export class FractalExplorer extends BaseMathVisualization<FractalParameters> {
   private program: WebGLProgram | null = null
   private uniforms = new Map<string, WebGLUniformLocation | null>()
 
+  private orbit: SVGPolylineElement | null = null
+  private orbitKey = ''
+  readonly attachOrbit = (node: SVGPolylineElement | null) => {
+    this.orbit = node
+    this.orbitKey = ''
+  }
+
   // The complex number under the pointer, shown as a Julia set in the inset
   private juliaAt: [number, number] | null = null
   private drag: { x: number; y: number; moved: boolean; inInset: boolean } | null = null
@@ -295,6 +302,7 @@ export class FractalExplorer extends BaseMathVisualization<FractalParameters> {
       this.unit / ratio,
       [this.parameters.juliaReal, this.parameters.juliaImaginary]
     )
+    this.drawOrbit()
     // The Julia inset: the same program through a second viewport
     const inset = this.getInset()
     if (inset && this.juliaAt) {
@@ -303,6 +311,33 @@ export class FractalExplorer extends BaseMathVisualization<FractalParameters> {
       const bottom = canvas.height - Math.round(inset.y * ratio) - side
       pass(left, bottom, side, side, 1, HOME.julia, SPAN / side, this.juliaAt)
     }
+  }
+
+  // Follow the selected point until it escapes or leaves the visible plane.
+  private drawOrbit(): void {
+    if (!this.orbit) return
+    const key = this.juliaAt && !this.flight ? JSON.stringify([this.juliaAt, this.view, this.size, this.shownZoom]) : ''
+    if (key === this.orbitKey) return
+    this.orbitKey = key
+    let points = ''
+    if (key && this.juliaAt) {
+      const [a, b] = this.juliaAt
+      const { x, y } = this.anchor
+      const unit = this.unit
+      let re = 0
+      let im = 0
+      for (let step = 0; step <= 48; step++) {
+        const px = x + (re - this.view.x) / unit
+        const py = y - (im - this.view.y) / unit
+        if (px < 0 || py < 0 || px > this.size.width || py > this.size.height) break
+        points += ` ${px.toFixed(1)},${py.toFixed(1)}`
+        if (re * re + im * im > 4) break
+        const next = re * re - im * im + a
+        im = 2 * re * im + b
+        re = next
+      }
+    }
+    this.orbit.setAttribute('points', points)
   }
 
   private drawCPU(): void {
@@ -592,7 +627,7 @@ export class FractalExplorer extends BaseMathVisualization<FractalParameters> {
       this.family === 'newton'
         ? 'Each point is handed to Newton’s method and shaded by the root of z³ = 1 it lands on. Darker points took more steps to get there.'
         : this.family === 'mandelbrot' && this.renderer === 'webgl2'
-          ? 'Black points never escape, and the rest are shaded by how fast they do. Point at the set, or press and hold, and the inset shows the Julia set for that point.'
+          ? 'Black points stay bounded. Hover or press and hold to trace the orbit from zero and see its Julia set.'
           : 'Black points never escape, and the rest are shaded by how fast they do. Drag to pan, and scroll or pinch to zoom.'
     return { title: 'Fractal', formula, text, note: this.place ?? undefined }
   }

@@ -9,13 +9,12 @@ import type { WasmStatus, WorkloadResult } from '@/lib/bench'
 import { createBenchClient, type BenchClient } from '@/lib/bench-client'
 import { workloads, type Workload } from '@/lib/bench-workloads'
 import { RaceLanes, type LanesHandle } from './RaceLanes'
-import { ResultBars, type Live } from './ResultBars'
+import { ResultBars, SAMPLES, type Live } from './ResultBars'
 import { SweepChart, type SweepPoint } from './SweepChart'
-import { TABLE_HEAD, cells, count, geomean, markdown, ms, verdictText } from './format'
+import { TABLE_HEAD, cells, count, geomean, leader, markdown, ms, verdictText } from './format'
 import { readEnvironment, type Environment } from './environment'
 import './bench.css'
 
-const SAMPLES = 30
 const MAIN = workloads.filter(w => w.group === 'main')
 const SMALL = workloads.filter(w => w.group === 'small')
 const SHOWN = [...MAIN, ...SMALL]
@@ -57,15 +56,18 @@ function sectionSentence(results: Record<string, WorkloadResult>, wasm: boolean 
   const ran = SMALL.filter(w => results[w.id])
   if (ran.length === 0) return 'Run this section to see, on your machine, when WebAssembly is worth reaching for.'
   const named = (rust: boolean) =>
-    ran.filter(w => results[w.id].valid && results[w.id].faster === (rust ? 'rust' : 'js')).map(w => PHRASE[w.id] ?? w.label)
+    ran.filter(w => leader(results[w.id]) === (rust ? 'rust' : 'js')).map(w => PHRASE[w.id] ?? w.label)
   const rust = named(true)
   const js = named(false)
   const differ = ran.filter(w => !results[w.id].valid).length
   const skipped = differ ? ` ${differ} result${differ > 1 ? 's were' : ' was'} left out because the outputs differed.` : ''
-  if (rust.length + js.length === 0) return 'No verdicts here, because the outputs differed.'
-  if (js.length === 0) return `On this run Rust was faster for ${rust.join(', ')}, so on this machine WebAssembly was worth reaching for in all of them.${skipped}`
-  if (rust.length === 0) return `On this run JavaScript was faster for ${js.join(', ')}, so on this machine WebAssembly was not worth reaching for in any of them.${skipped}`
-  return `On this run Rust was faster for ${rust.join(', ')}; JavaScript was faster for ${js.join(', ')}. So on this machine WebAssembly was worth reaching for in the first group and not in the second.${skipped}`
+  const close = ran.filter(w => results[w.id].verdict && !leader(results[w.id]))
+  const summary = [
+    rust.length && `Rust was faster for ${rust.join(', ')}.`,
+    js.length && `JavaScript was faster for ${js.join(', ')}.`,
+    close.length && `Times were within 0.5% for ${close.map(w => PHRASE[w.id]).join(', ')}.`,
+  ].filter(Boolean).join(' ')
+  return summary ? summary + skipped : 'No verdicts to compare.'
 }
 
 export function WasmBenchmark() {
@@ -95,19 +97,20 @@ export function WasmBenchmark() {
     const client = clientRef.current
     if (!client) throw new Error('disposed')
     if (!inSweep) {
-      flushSync(() => setSelected(w.id))
+      flushSync(() => {
+        setSelected(w.id)
+        setLive({ id: w.id, size, samples: {} })
+      })
       lanesRef.current?.reset()
-      setLive({ id: w.id, samples: {} })
       if (w.race && !reducedRef.current) {
         await client.race(w.id, size, (side, fraction, chunk) => lanesRef.current?.progress(w.id, side, fraction, `${Math.round(fraction * 100)}%`, chunk))
       }
     }
     return client.run(w.id, size, {
       onSample: (side, sampleMs, index) => {
-        if (inSweep) return
-        lanesRef.current?.progress(w.id, side, (index + 1) / SAMPLES, `timing ${index + 1} of ${SAMPLES}`)
-        if (reducedRef.current) return
-        setLive(prev => prev && { id: prev.id, samples: { ...prev.samples, [side]: [...(prev.samples[side] ?? []), sampleMs] } })
+        if (inSweep || reducedRef.current) return
+        lanesRef.current?.progress(w.id, side, (index + 1) / SAMPLES, `${index + 1}/${SAMPLES}`)
+        setLive(prev => prev && { ...prev, samples: { ...prev.samples, [side]: [...(prev.samples[side] ?? []), sampleMs] } })
       },
     })
   }, [])
@@ -216,11 +219,24 @@ export function WasmBenchmark() {
   const mean = geomean(MAIN.map(entry => results[entry.id]))
   const shownResults = SHOWN.filter(entry => results[entry.id])
   const sweepWorkload = sweep ? SHOWN.find(entry => entry.id === sweep.id) : undefined
-  const size = results[w.id]?.size ?? sizes[w.id]
+  const runSelected = () => runJobs([{ w, size: sizes[w.id] }], 'run')
+  const running = live?.id === w.id
+  const size = running ? live.size : results[w.id]?.size ?? sizes[w.id]
 
   return (
     <>
-      <ScrollLayout visual={<RaceLanes key={w.id} ref={lanesRef} workload={w} size={size} result={results[w.id]} wasm={wasm} running={live?.id === w.id} />}>
+      <ScrollLayout visual={
+        <RaceLanes
+          key={w.id}
+          ref={lanesRef}
+          workload={w}
+          size={size}
+          result={running ? undefined : results[w.id]}
+          wasm={wasm}
+          live={running ? live : null}
+          onRun={idle ? runSelected : undefined}
+        />
+      }>
         <h2>Workloads</h2>
         {status === null && <p className="wasm-status">Loading the WebAssembly module.</p>}
         {status?.wasm && <p className="wasm-status">The WebAssembly module loaded in {ms(status.info?.loadMs)}.</p>}
@@ -240,7 +256,7 @@ export function WasmBenchmark() {
             <p className="wasm-fixed">{w.label}: fixed at {w.sizeLabel(w.minSize)}</p>
           ) : (
             <Slider
-              label={`Size for ${w.label}`}
+              label="Next run size"
               value={sizes[w.id]}
               min={w.minSize}
               max={w.maxSize}
@@ -252,7 +268,7 @@ export function WasmBenchmark() {
             />
           )}
           <Actions>
-            <Button variant="primary" disabled={!idle} onClick={() => runJobs([{ w, size: sizes[w.id] }], 'run')}>
+            <Button variant="primary" disabled={!idle} onClick={runSelected}>
               Run
             </Button>
             <Button disabled={!idle} onClick={() => runJobs(SHOWN.map(entry => ({ w: entry, size: sizes[entry.id] })), 'all')}>

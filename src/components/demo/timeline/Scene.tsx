@@ -1,5 +1,5 @@
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
-import { Html, OrbitControls } from '@react-three/drei'
+import { OrbitControls } from '@react-three/drei'
 import { Bloom, EffectComposer } from '@react-three/postprocessing'
 import { RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { CatmullRomCurve3, Color, InstancedMesh, Matrix4, PerspectiveCamera, Quaternion, SRGBColorSpace, Vector3 } from 'three'
@@ -40,8 +40,8 @@ const restoreWarn = () => {
 }
 const TICK = bone(0.5)
 
-const CAMERA_DISTANCE = 24
-const CAMERA_RISE = 6
+const CAMERA_DISTANCE = 36
+const CAMERA_RISE = 14
 const INTRO_SECONDS = 1.2
 const DAMPING = 4
 
@@ -84,70 +84,144 @@ function Helix({ roles, calc, tones }: { roles: TimelineRole[]; calc: TimelinePo
   )
 }
 
-function Station({ role, position, tone }: { role: TimelineRole; position: Vector3; tone: Tone }) {
+// Fine radial cuts across the ribbon, with longer marks on the first of each month.
+function Calendar({ calc }: { calc: TimelinePositionCalculator }) {
+  const { positions, colors } = useMemo(() => {
+    const points: number[] = []
+    const shades: number[] = []
+    const date = new Date(calc.start)
+    date.setUTCDate(1)
+    while (date <= calc.end) {
+      const start = date.getTime()
+      date.setUTCMonth(date.getUTCMonth() + 1)
+      for (let step = 0; step < 10; step++) {
+        const time = start + ((date.getTime() - start) * step) / 10
+        if (time < calc.start.getTime() || time > calc.end.getTime()) continue
+        const point = calc.pointAtDate(time)
+        const radial = new Vector3(point.x, 0, point.z).normalize()
+        const january = step === 0 && new Date(start).getUTCMonth() === 0
+        const outer = january ? 2.4 : step === 0 ? 1.2 : 0.8
+        points.push(...point.clone().addScaledVector(radial, -0.8).toArray(), ...point.addScaledVector(radial, outer).toArray())
+        shades.push(...bone(step ? 0.09 : 0.45).toArray(), ...bone(step ? 0.48 : 1).toArray())
+      }
+    }
+    return { positions: new Float32Array(points), colors: new Float32Array(shades) }
+  }, [calc])
+
+  return (
+    <lineSegments>
+      <bufferGeometry>
+        <bufferAttribute attach="attributes-position" args={[positions, 3]} />
+        <bufferAttribute attach="attributes-color" args={[colors, 3]} />
+      </bufferGeometry>
+      <lineBasicMaterial vertexColors />
+    </lineSegments>
+  )
+}
+
+// A woven edge opens and closes once per year along the outer edge of the calendar.
+function Filaments({ calc }: { calc: TimelinePositionCalculator }) {
+  const positions = useMemo(() => {
+    const points: number[] = []
+    const radial = new Vector3()
+    const steps = Math.ceil(calc.years * 72)
+    for (let strand = 0; strand < 9; strand++) {
+      const fraction = strand / 8
+      for (let step = 0; step <= steps; step++) {
+        const t = step / steps
+        const angle = 2 * Math.PI * (calc.years * t + fraction * 0.18)
+        const point = calc.pointAtParam(t)
+        radial.set(point.x, 0, point.z).normalize()
+        point.addScaledVector(radial, 1.05 + fraction * (0.8 + Math.cos(angle)))
+        point.y += fraction * 1.8 * Math.sin(angle)
+        if (step > 0) points.push(...point.toArray())
+        if (step < steps) points.push(...point.toArray())
+      }
+    }
+    return new Float32Array(points)
+  }, [calc])
+  return (
+    <lineSegments>
+      <bufferGeometry>
+        <bufferAttribute attach="attributes-position" args={[positions, 3]} />
+      </bufferGeometry>
+      <lineBasicMaterial color={bone(0.33)} transparent opacity={0.65} depthWrite={false} />
+    </lineSegments>
+  )
+}
+
+function Station({ position, tone, moved }: { position: Vector3; tone: Tone; moved: boolean }) {
   return (
     <group position={position}>
-      <mesh scale={tone === 'active' ? 1.25 : 0.8}>
-        <octahedronGeometry args={[0.6]} />
-        <meshBasicMaterial color={TONES[tone]} toneMapped={false} />
+      <mesh scale={tone === 'active' ? 1.2 : 0.7} rotation={[0, 0.6, 0]}>
+        <octahedronGeometry args={[0.9]} />
+        <meshStandardMaterial color={tone === 'active' ? bone(1) : TONES[tone]} flatShading roughness={0.28} />
       </mesh>
-      <Html>
-        <div className="timeline-label" data-tone={tone}>
-          {role.company}
-        </div>
-      </Html>
+      {moved && (
+        <mesh rotation={[0.45, 0, -0.45]}>
+          <torusGeometry args={[1.45, 0.035, 6, 80]} />
+          <meshBasicMaterial color={tone === 'active' ? TONES.lit : TICK} />
+        </mesh>
+      )}
     </group>
   )
 }
 
-// A ring around the helix where the city changes, with the place name
-function PlaceRing({ place, calc, date }: { place: string; calc: TimelinePositionCalculator; date: Date }) {
-  const t = calc.paramAtDate(date)
-  const position = useMemo(() => calc.pointAtParam(t), [calc, t])
-  const quaternion = useMemo(() => {
-    const tangent = calc.pointAtParam(Math.min(1, t + 0.002)).sub(calc.pointAtParam(Math.max(0, t - 0.002))).normalize()
-    return new Quaternion().setFromUnitVectors(new Vector3(0, 0, 1), tangent)
-  }, [calc, t])
-  return (
-    <group position={position} quaternion={quaternion}>
-      <mesh>
-        <torusGeometry args={[1.1, 0.04, 6, 40]} />
-        <meshBasicMaterial color={TICK} toneMapped={false} />
-      </mesh>
-      <Html>
-        <div className="timeline-place">{place}</div>
-      </Html>
-    </group>
-  )
+interface Mark {
+  position: Vector3
+  year: number
+  role?: TimelineRole
+  tone?: Tone
 }
 
-// One tick and numeral at each January, pointing out from the helix
-function YearTicks({ calc }: { calc: TimelinePositionCalculator }) {
-  const ticks = useMemo(
-    () =>
-      januaries(calc.start, calc.end).map(date => {
-        const from = calc.pointAtDate(date)
-        const to = from.clone().add(new Vector3(from.x, 0, from.z).normalize().multiplyScalar(2.4))
-        return { year: date.getUTCFullYear(), from, to }
-      }),
-    [calc]
-  )
-  const positions = useMemo(() => new Float32Array(ticks.flatMap(({ from, to }) => [...from.toArray(), ...to.toArray()])), [ticks])
-  return (
-    <>
-      <lineSegments>
-        <bufferGeometry>
-          <bufferAttribute attach="attributes-position" args={[positions, 3]} />
-        </bufferGeometry>
-        <lineBasicMaterial color={TICK} toneMapped={false} />
-      </lineSegments>
-      {ticks.map(tick => (
-        <Html key={tick.year} position={tick.to}>
-          <div className="timeline-year">{tick.year}</div>
-        </Html>
-      ))}
-    </>
-  )
+// Place the active station first. Suppress lower priority labels when the camera crowds them together.
+function LabelLayout({ marks, layer }: { marks: Mark[]; layer: RefObject<HTMLDivElement | null> }) {
+  const projected = useMemo(() => new Vector3(), [])
+  const view = useMemo(() => new Matrix4(), [])
+  const previous = useRef(new Matrix4())
+  const lastMarks = useRef<Mark[]>([])
+  useFrame(({ camera, size }) => {
+    if (!layer.current) return
+    camera.updateMatrixWorld()
+    view.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    if (lastMarks.current === marks && previous.current.equals(view)) return
+    previous.current.copy(view)
+    lastMarks.current = marks
+    const placed: { x: number; y: number; w: number; h: number }[] = []
+    marks.forEach(({ position, role }, index) => {
+      const label = layer.current?.children[index] as HTMLElement
+      projected.copy(position).applyMatrix4(view)
+      const x = Math.round(((projected.x + 1) * size.width) / 2)
+      const y = Math.round(((1 - projected.y) * size.height) / 2)
+      const w = label.offsetWidth
+      const h = label.offsetHeight
+      const gap = role ? Math.min(40, size.height * 0.055) : 4
+      const edge = window.innerWidth < 768 ? 30 : 6
+      const right = x + gap + w < size.width - edge
+      const beside = right || x - gap - w > 4
+      const left = beside ? (right ? x + gap : x - gap - w) : x - w / 2
+      const top = beside ? y - h / 2 : y + gap
+      const behindControls =
+        window.innerWidth >= 768 && ((top + h > size.height - 180 && left + w > size.width - 350) || (top + h > size.height - 125 && left < 175))
+      const hidden =
+        behindControls ||
+        projected.z > 1 ||
+        projected.z < -1 ||
+        x < 0 ||
+        x > size.width ||
+        left < 4 ||
+        left + w > size.width - edge ||
+        top < 6 ||
+        top + h > size.height - 6 ||
+        placed.some(box => left < box.x + box.w + 5 && left + w + 5 > box.x && top < box.y + box.h + 5 && top + h + 5 > box.y)
+      label.style.visibility = hidden ? 'hidden' : 'visible'
+      if (!hidden) {
+        label.style.transform = `translate(${left}px, ${top}px)`
+        placed.push({ x: left, y: top, w, h })
+      }
+    })
+  })
+  return null
 }
 
 // A seeded generator, so the stars are the same on every visit
@@ -220,7 +294,11 @@ function Trail({ from, to, lit }: { from: Vector3; to: Vector3; lit: boolean }) 
     control.y += 2
     const points = Array.from({ length: 40 }, (_, index) => {
       const t = index / 39
-      return from.clone().multiplyScalar((1 - t) ** 2).addScaledVector(control, 2 * (1 - t) * t).addScaledVector(to, t * t)
+      return from
+        .clone()
+        .multiplyScalar((1 - t) ** 2)
+        .addScaledVector(control, 2 * (1 - t) * t)
+        .addScaledVector(to, t * t)
     })
     return new Float32Array(points.flatMap(point => point.toArray()))
   }, [from, to])
@@ -265,17 +343,14 @@ function CameraRig({
   lookAround: boolean
 }) {
   const invalidate = useThree(state => state.invalidate)
-  const overview = useMemo(
-    () => ({ position: new Vector3(0, calc.height + 30, 70), look: new Vector3(0, calc.height * 0.4, 0) }),
-    [calc]
-  )
+  const overview = useMemo(() => ({ position: new Vector3(0, calc.height + 30, 70), look: new Vector3(0, calc.height * 0.4, 0) }), [calc])
   const position = useRef(new Vector3())
   const goalPosition = useRef(new Vector3())
   const goalLook = useRef(new Vector3())
   const intro = useRef(0)
   const started = useRef(false)
 
-  useFrame(({ camera }, delta) => {
+  useFrame(({ camera, size }, delta) => {
     const dt = Math.min(delta, 0.1)
     if (lookAround) {
       // OrbitControls owns the camera. Keep our state on it so locking again eases back.
@@ -286,7 +361,7 @@ function CameraRig({
     goalPosition.current
       .set(focus.x, 0, focus.z)
       .normalize()
-      .multiplyScalar(CAMERA_DISTANCE)
+      .multiplyScalar(Math.max(CAMERA_DISTANCE, (30 * size.height) / size.width))
       .add(focus)
       .setY(focus.y + CAMERA_RISE)
 
@@ -311,16 +386,14 @@ function CameraRig({
     }
     camera.position.copy(position.current)
     camera.lookAt(lookRef.current)
+    // Leave room above the first station and below the last for the rest of the spiral.
+    if (camera instanceof PerspectiveCamera) {
+      const progress = lookRef.current.y / calc.height
+      const room = window.innerWidth < 768 ? 0.16 : Math.min(0.16, 0.5 - 215 / size.height)
+      const lift = size.height * Math.min(0.19, progress - room)
+      camera.setViewOffset(size.width, size.height, 0, lift, size.width, size.height)
+    }
   })
-
-  // Hold the helix a little above centre, clear of the rail and ledger along the bottom
-  const size = useThree(state => state.size)
-  const camera = useThree(state => state.camera)
-  useEffect(() => {
-    const lift = size.width >= 768 ? 70 : 0
-    if (camera.type === 'PerspectiveCamera') (camera as PerspectiveCamera).setViewOffset(size.width, size.height, 0, lift, size.width, size.height)
-    invalidate()
-  }, [size, camera, invalidate])
 
   // Under reduced motion the loop only runs on demand: render when the page scrolls
   useEffect(() => {
@@ -384,39 +457,66 @@ export default function Scene({ roles, calc, dateRef, active, matches, lookAroun
     [roles]
   )
 
+  const layer = useRef<HTMLDivElement>(null)
+  const marks: Mark[] = roles.map((role, index) => ({
+    role,
+    position: stations[index],
+    year: role.start.getUTCFullYear(),
+    tone: tones[index]
+  }))
+  marks.unshift(...marks.splice(active, 1))
+  for (const date of januaries(calc.start, calc.end)) {
+    if (roles.some(role => role.start.getTime() === date.getTime())) continue
+    const position = calc.pointAtDate(date)
+    position.addScaledVector(new Vector3(position.x, 0, position.z).normalize(), 2.4)
+    marks.push({ position, year: date.getUTCFullYear() })
+  }
+
   return (
-    <Canvas
-      aria-hidden="true"
-      flat
-      dpr={dpr}
-      frameloop={frameloop}
-      gl={{ antialias: true, alpha: false, powerPreference: 'high-performance' }}
-      camera={{ fov: 40, near: 0.1, far: 400 }}
-      onCreated={() => {
-        restoreWarn()
-        onReady()
-      }}>
-      <color attach="background" args={['#000000']} />
-      {!reduced && <QualityMonitor onDecline={() => setQuality(level => Math.max(0, level - 1))} />}
-      <CameraRig calc={calc} roles={roles} dateRef={dateRef} lookRef={lookRef} reduced={reduced} lookAround={lookAround} />
-      {lookAround && <Orbit lookRef={lookRef} />}
-      <Helix roles={roles} calc={calc} tones={tones} />
-      <YearTicks calc={calc} />
-      <Stars height={calc.height} />
-      {roles.map((role, index) => (
-        <Station key={role.id} role={role} position={stations[index]} tone={tones[index]} />
-      ))}
-      {roles.map((role, index) =>
-        index === 0 || role.place !== roles[index - 1].place ? <PlaceRing key={role.id} place={role.place} calc={calc} date={role.start} /> : null
-      )}
-      {trails.map(({ from, to }) => (
-        <Trail key={`${from}-${to}`} from={stations[from]} to={stations[to]} lit={active === from || active === to} />
-      ))}
-      {quality > 0 && (
-        <EffectComposer multisampling={0}>
-          <Bloom mipmapBlur intensity={0.45} luminanceThreshold={1} luminanceSmoothing={0.1} />
-        </EffectComposer>
-      )}
-    </Canvas>
+    <>
+      <Canvas
+        aria-hidden="true"
+        flat
+        dpr={dpr}
+        frameloop={frameloop}
+        gl={{ antialias: true, alpha: false, powerPreference: 'high-performance' }}
+        camera={{ fov: 40, near: 0.1, far: 400 }}
+        onCreated={() => {
+          restoreWarn()
+          onReady()
+        }}>
+        <color attach="background" args={['#000000']} />
+        {!reduced && <QualityMonitor onDecline={() => setQuality(level => Math.max(0, level - 1))} />}
+        <CameraRig calc={calc} roles={roles} dateRef={dateRef} lookRef={lookRef} reduced={reduced} lookAround={lookAround} />
+        {lookAround && <Orbit lookRef={lookRef} />}
+        <Helix roles={roles} calc={calc} tones={tones} />
+        <Calendar calc={calc} />
+        <Filaments calc={calc} />
+        <LabelLayout marks={marks} layer={layer} />
+        <ambientLight intensity={0.45} />
+        <directionalLight position={[6, 9, 3]} intensity={4} />
+        <Stars height={calc.height} />
+        {roles.map((role, index) => (
+          <Station key={role.id} position={stations[index]} tone={tones[index]} moved={role.place !== roles[index - 1]?.place} />
+        ))}
+        {trails.map(({ from, to }) => (
+          <Trail key={`${from}-${to}`} from={stations[from]} to={stations[to]} lit={active === from || active === to} />
+        ))}
+        {quality > 0 && (
+          <EffectComposer multisampling={quality === 2 ? 2 : 0}>
+            <Bloom mipmapBlur intensity={0.45} luminanceThreshold={1} luminanceSmoothing={0.1} />
+          </EffectComposer>
+        )}
+      </Canvas>
+      <div ref={layer} className="timeline-labels">
+        {marks.map(({ year, role, tone }) => (
+          <div key={role?.id ?? year} data-tone={tone}>
+            {role && <span>{role.company}</span>}
+            {year}
+            {role && ` · ${role.place}`}
+          </div>
+        ))}
+      </div>
+    </>
   )
 }

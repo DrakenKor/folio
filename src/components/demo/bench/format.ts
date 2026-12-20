@@ -34,10 +34,20 @@ export function rowState(result: WorkloadResult | undefined): RowState {
   return result.verdict ? 'verdict' : 'single'
 }
 
+// A ratio rounded to 1.00 cannot support a displayed winner.
+export function leader(result: WorkloadResult | undefined) {
+  return result?.valid && result.ratio && result.ratio > 1.005 ? result.faster : null
+}
+
+function speedup(faster: string | null, ratio: number) {
+  if (ratio <= 1.005) return 'Within 0.5%'
+  return `${faster === 'rust' ? 'Rust' : 'JavaScript'} ${ratio.toFixed(ratio < 1.05 ? 2 : 1)}x faster`
+}
+
 export function verdictText(result: WorkloadResult | undefined): string {
   const state = rowState(result)
   if (state === 'differ') return 'Outputs differ'
-  if (state === 'verdict') return result!.verdict!
+  if (state === 'verdict' && result?.ratio) return speedup(result.faster, result.ratio)
   if (state === 'single') return 'JavaScript only, no verdict'
   return 'Not run'
 }
@@ -74,5 +84,5 @@ export function geomean(results: (WorkloadResult | undefined)[]): { text: string
   if (logs.length === 0) return null
   const g = Math.exp(logs.reduce((a, b) => a + b, 0) / logs.length)
   if (!Number.isFinite(g) || g <= 0) return null
-  return { text: g >= 1 ? `Rust ${g.toFixed(1)}x faster` : `JavaScript ${(1 / g).toFixed(1)}x faster`, n: logs.length }
+  return { text: speedup(g >= 1 ? 'rust' : 'js', Math.max(g, 1 / g)), n: logs.length }
 }
