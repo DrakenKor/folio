@@ -1,5 +1,4 @@
 const CELL = 20
-const RADIUS = 7
 
 interface AvalancheWallProps {
   // One entry per digest bit: 1 is a filled diamond, 0 an outline
@@ -22,17 +21,23 @@ export function AvalancheWall({ bits, changed, generation, label }: AvalancheWal
       viewBox={`0 0 ${columns * CELL} ${rows * CELL}`}
       role="img"
       aria-label={`${label}: ${bits.length} bits, a filled diamond for each 1 and an outline for each 0`}>
+      <defs>
+        <g id="crypto-gem">
+          <path d="M0 -8 8 0 0 8 -8 0Z" />
+          <g fill="var(--demo-black)" stroke="none">
+            <path d="M0 -8 8 0 -1 -1Z" opacity=".18" />
+            <path d="M8 0 0 8 -1 -1Z" opacity=".55" />
+            <path d="M0 8 -8 0 -1 -1Z" opacity=".32" />
+          </g>
+        </g>
+      </defs>
       {Array.from(bits, (bit, index) => {
         const x = (index % columns) * CELL + CELL / 2
         const y = Math.floor(index / columns) * CELL + CELL / 2
         return (
-          <polygon
-            key={index}
-            className="crypto-bit"
-            data-on={bit}
-            data-flash={changed?.[index] ? flash : undefined}
-            points={`${x},${y - RADIUS} ${x + RADIUS},${y} ${x},${y + RADIUS} ${x - RADIUS},${y}`}
-          />
+          <g key={index} transform={`translate(${x} ${y})`}>
+            <use href="#crypto-gem" className="crypto-bit" data-on={bit} data-flash={changed?.[index] ? flash : undefined} />
+          </g>
         )
       })}
     </svg>

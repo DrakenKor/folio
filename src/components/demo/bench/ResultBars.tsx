@@ -2,10 +2,13 @@
 
 import type { WorkloadResult } from '@/lib/bench'
 import type { Workload } from '@/lib/bench-workloads'
-import { median, ms, rowState, verdictText } from './format'
+import { leader, median, ms, rowState, verdictText } from './format'
+
+export const SAMPLES = 30
 
 export interface Live {
   id: string
+  size: number
   samples: Record<string, number[]>
 }
 
@@ -48,12 +51,12 @@ export function ResultBars({ rows, selected, locked, live, wasm, onSelect }: Pro
           <li key={w.id} className="wasm-row" data-selected={selected === w.id ? 'true' : 'false'}>
             <button type="button" className="wasm-row-head" aria-pressed={selected === w.id} disabled={locked && selected !== w.id} onClick={() => onSelect(w.id)}>
               <span className="wasm-row-name">{w.label}</span>
-              <span className="wasm-row-size">{result ? w.sizeLabel(result.size) : ''}</span>
-              <span className="wasm-row-verdict" data-signal={state === 'differ' ? 'change' : result?.faster === 'rust' && state === 'verdict' ? 'compiled' : result?.faster === 'js' && state === 'verdict' ? 'interpreted' : undefined}>
+              <span className="wasm-row-size">{running ? w.sizeLabel(live.size) : result ? w.sizeLabel(result.size) : ''}</span>
+              <span className="wasm-row-verdict" data-signal={state === 'differ' ? 'change' : leader(result) === 'rust' && state === 'verdict' ? 'compiled' : leader(result) === 'js' && state === 'verdict' ? 'interpreted' : undefined}>
                 {running ? 'Running' : verdictText(result)}
               </span>
             </button>
-            {bars
+            {(running || result) && bars
               .filter(b => b.id === 'js' || wasm !== false)
               .map(b => (
                 <div key={b.id} className="wasm-bar" data-side={b.id} data-state={state}>

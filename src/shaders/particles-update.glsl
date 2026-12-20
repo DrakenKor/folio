@@ -63,7 +63,9 @@ void main() {
   vec2 vel = a_state.zw;
 
   vec2 acc = 4.0 * u_spring * (a_home * u_fit + u_center - pos);
-  acc += 0.1 * u_flow * curl(pos * 1.5, u_time * 0.12);
+  // The lightest grains peel away from the silhouette in the same current.
+  float drift = 0.28 + 8.0 * smoothstep(0.81, 1.0, a_seed);
+  acc += drift * 0.1 * u_flow * curl(pos * 1.5, u_time * 0.12);
   acc -= 2.0 * u_drag * vel;
 
   for (int i = 0; i < 5; i++) {
@@ -72,7 +74,7 @@ void main() {
     float r = length(d);
     if (r < u_reach && r > 1e-5) {
       float k = 1.0 - r / u_reach;
-      acc += u_pointerSign * 60.0 * k * k * d / r;
+      acc += u_pointerSign * 60.0 * k * k * (d + 0.32 * vec2(-d.y, d.x)) / r;
     }
   }
 

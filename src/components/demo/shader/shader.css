@@ -27,6 +27,22 @@
   width: auto;
 }
 
+/* Reserve the middle of the stage for the live preview. */
+@media (min-width: 768px) {
+  .shader-panel ~ .demo-rail {
+    max-width: calc(30% - var(--demo-gutter));
+  }
+
+  .shader-panel ~ .demo-rail .demo-select {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .shader-panel ~ .demo-rail select {
+    max-width: 100%;
+  }
+}
+
 .shader-panel-body {
   display: flex;
   flex: 1;

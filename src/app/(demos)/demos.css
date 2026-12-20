@@ -818,6 +818,7 @@ html:has(.demo-shell) body {
   margin: 0;
   padding: 0;
   list-style: none;
+  overflow-wrap: anywhere;
 }
 
 .demo-notes-next {
@@ -829,7 +830,7 @@ html:has(.demo-shell) body {
 
 .demo-scroll {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 68ch);
+  grid-template-columns: minmax(0, 1fr) min(52%, 68ch);
   padding-top: var(--demo-bar);
 }
 
@@ -896,9 +897,19 @@ html:has(.demo-shell) body {
     display: none;
   }
 
-  /* The pause pill is fixed to the viewport, so it clears the sheet itself */
-  .demo-shell:has(.demo-sheet) .demo-play {
-    bottom: 124px;
+  /* Keep Play beside Back, clear of the readouts and the sheet. */
+  .demo-play {
+    position: absolute;
+    top: 6px;
+    left: 82px;
+    bottom: auto;
+    z-index: 11;
+    padding: 0 12px;
+    transform: none;
+  }
+
+  .demo-play span {
+    display: none;
   }
 
   .demo-sheet {
@@ -936,7 +947,7 @@ html:has(.demo-shell) body {
     place-items: center;
     flex: none;
     width: 100%;
-    height: 28px;
+    height: 44px;
     cursor: grab;
     touch-action: none;
   }
@@ -950,6 +961,27 @@ html:has(.demo-shell) body {
 
   .demo-sheet .demo-rail-body {
     padding-top: 0;
+  }
+
+  /* At rest, show one complete row. Expanding reveals the remaining controls. */
+  .demo-sheet[data-stop='rest'][data-dragging='false'] .demo-rail-tabs + .demo-rail-body,
+  .demo-sheet[data-stop='rest'][data-dragging='false'] .demo-rail-body > :not(:first-child) {
+    display: none;
+  }
+
+  .demo-sheet[data-stop='rest'] .demo-rail-body {
+    padding-bottom: 0;
+  }
+
+  .demo-sheet[data-stop='rest'] .demo-segmented {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0;
+  }
+
+  .demo-sheet[data-stop='rest'] .demo-segmented legend {
+    width: auto;
   }
 
   .demo-scroll {

@@ -29,7 +29,10 @@ void main() {
   } else if (u_palette == 2) {
     color = hsv(atan(a_home.y, a_home.x) / 6.2831853 + length(a_home) * 0.3, 0.55, 0.95);
   }
-  v_color = color * u_alpha * (0.7 + 0.6 * a_seed);
+  float speed = smoothstep(0.08, 1.0, length(a_state.zw));
+  float glint = smoothstep(0.98, 1.0, a_seed);
+  float light = clamp(0.94 + dot(a_home, vec2(-0.42, 0.32)), 0.42, 1.4);
+  v_color = color * u_alpha * (light + speed + glint);
   gl_Position = vec4(a_state.x / u_aspect, a_state.y, 0.0, 1.0);
-  gl_PointSize = u_size;
+  gl_PointSize = u_size * (0.84 + 0.38 * a_seed + 1.1 * glint + 0.32 * speed);
 }

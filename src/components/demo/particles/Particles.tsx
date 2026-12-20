@@ -5,7 +5,7 @@ import { Poster, Stage, useDemoShell, useShortcut } from '@/components/demo/Demo
 import { Ledger } from '@/components/demo/Ledger'
 import { Notes, NotesSection, NotesSource } from '@/components/demo/Notes'
 import { Rail, useIsPhone } from '@/components/demo/Rail'
-import { Actions, Button, Segmented, Select, Slider } from '@/components/demo/controls'
+import { Button, Segmented, Select, Slider } from '@/components/demo/controls'
 import { useStage } from '@/hooks/useStage'
 import { Palette, Rgb, Simulation, createSimulation, liveBuffers } from './simulation'
 import { Homes, Shape, buildHomes } from './shapes'
@@ -17,7 +17,7 @@ const PHONE_TIER = 1
 const DESKTOP_TIER = 2
 // Seconds the points drift before the springs switch on
 const ENTRANCE = 1.5
-const ENTRANCE_FLOW = 6
+const ENTRANCE_FLOW = 0.75
 const SCATTER = 2.5
 const STEP_DOWN_MS = 22
 
@@ -45,7 +45,7 @@ const token = (element: Element, name: string): Rgb => {
 }
 
 export function Particles() {
-  const { reducedMotion } = useDemoShell()
+  const { paused, reducedMotion } = useDemoShell()
   const phone = useIsPhone()
   const [shape, setShape] = useState<Shape>('portrait')
   const [chosenTier, setChosenTier] = useState<number | null>(null)
@@ -112,7 +112,7 @@ export function Particles() {
           aspect,
           pointers: pointers.flat(),
           scatter: scatterRef.current ? SCATTER : 0,
-          scatterCenter: pointers[0] ?? [0, 0]
+          scatterCenter: pointers[0] ?? center
         })
         scatterRef.current = false
       }
@@ -159,7 +159,10 @@ export function Particles() {
 
   // One pair of state buffers per count: the old pair is deleted first
   useEffect(() => {
-    simRef.current?.setCount(count)
+    const { cssWidth, cssHeight } = stage.sizeRef.current
+    const { fit, center } = layoutFor(1, cssWidth, cssHeight)
+    simRef.current?.setCount(count, fit, center)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [count, generation])
 
   // Homes for the shape and count. Positions are left alone, so the springs
@@ -191,8 +194,8 @@ export function Particles() {
   if (!halved && stage.scale === 0.5 && stage.frameMs > STEP_DOWN_MS) setHalved(true)
 
   const scatter = () => {
+    if (paused) return
     scatterRef.current = true
-    stage.redraw()
   }
   useShortcut('s', 'Scatter the points', scatter)
 
@@ -236,7 +239,10 @@ export function Particles() {
     if (move) {
       event.preventDefault()
       const v = virtual.current
-      if (!v.on) Object.assign(v, { x: cssWidth / 2, y: cssHeight / 2, on: true })
+      if (!v.on) {
+        const { center } = layoutFor(1, cssWidth, cssHeight)
+        Object.assign(v, { x: (cssWidth + center[0] * cssHeight) / 2, y: cssHeight / 2, on: true })
+      }
       v.x = Math.min(cssWidth, Math.max(0, v.x + move[0] * step))
       v.y = Math.min(cssHeight, Math.max(0, v.y + move[1] * step))
       if (cursorRef.current) {
@@ -296,7 +302,10 @@ export function Particles() {
           </div>
         )}
         <Rail>
-          <Select label="Shape" value={shape} options={SHAPES} onChange={setShape} />
+          <div className="particles-shape">
+            <Select label="Shape" value={shape} options={SHAPES} onChange={setShape} />
+            <Button variant="primary" onClick={scatter} disabled={paused}>Scatter</Button>
+          </div>
           <Slider
             label="Count"
             value={tier}
@@ -335,18 +344,13 @@ export function Particles() {
               { value: 'spectrum', label: 'Spectrum' }
             ]}
           />
-          <Actions>
-            <Button variant="primary" onClick={scatter}>
-              Scatter
-            </Button>
-          </Actions>
         </Rail>
         <Ledger
           rows={[
             halved
               ? { key: 'Particles', value: `${live}, halved to keep up`, signal: 'change' }
               : { key: 'Particles', value: live },
-            { key: 'Frame', value: `${stage.frameMs.toFixed(1)} ms` },
+            { key: 'Frame', value: stage.frameMs ? `${stage.frameMs.toFixed(1)} ms` : '—' },
             { key: 'Engine', value: 'GPU, transform feedback', signal: 'compiled' },
             { key: 'Resolution', value: `${width} x ${height} at ${Number(ratio.toFixed(2))}x` }
           ]}

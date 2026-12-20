@@ -58,10 +58,15 @@
   max-height: 100%;
 }
 
+.crypto-wall {
+  width: min(100%, 560px);
+  background: radial-gradient(closest-side, var(--demo-line), transparent);
+}
+
 .crypto-bit {
-  fill: none;
-  stroke: var(--demo-bone);
-  stroke-width: 1;
+  fill: var(--demo-black);
+  stroke: var(--demo-dim);
+  stroke-width: 0.8;
 }
 
 .crypto-bit[data-on='1'] {
@@ -79,6 +84,9 @@
 
 @keyframes crypto-flash-a {
   from {
+    transform: scaleX(0.45);
+  }
+  0%, 40% {
     fill: var(--signal-change);
     stroke: var(--signal-change);
   }
@@ -86,6 +94,9 @@
 
 @keyframes crypto-flash-b {
   from {
+    transform: scaleX(0.45);
+  }
+  0%, 40% {
     fill: var(--signal-change);
     stroke: var(--signal-change);
   }
@@ -349,6 +360,11 @@
 /* ── Phones: the visual is the top 40%, so the ledger runs along one line ── */
 
 @media (max-width: 767px) {
+  .crypto-bit[data-on='0'] {
+    stroke: var(--demo-bone);
+    stroke-width: 1.35;
+  }
+
   .crypto-layer {
     gap: 8px;
     padding: 12px var(--demo-gutter);

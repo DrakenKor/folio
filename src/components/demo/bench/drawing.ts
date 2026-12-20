@@ -27,17 +27,24 @@ export function sizeCanvas(ctx: CanvasRenderingContext2D, width: number, height:
 export function drawMandelbrot(ctx: CanvasRenderingContext2D, chunk: MandelChunk, tint: Rgb) {
   sizeCanvas(ctx, GRID, GRID)
   const { y0, y1, width, rows } = chunk
+  // Dark outer bands, luminous escape contours and a white rim around the set.
+  const palette = Array.from({ length: 256 }, (_, v) => {
+    const level = v === 255 ? 0 : Math.min(1, Math.max(0, (v - 2.75) / 9))
+    const band = 0.70 + 0.30 * Math.cos(Math.log(v + 1) * 14)
+    const highlight = v === 255 ? 0 : Math.min(1, Math.max(0, (v - 13) / 36))
+    return tint.map(c => c * level * band * (1 - highlight) + 255 * highlight)
+  })
   const row = ctx.createImageData(GRID, 1)
   for (let ty = 0; ty < GRID; ty++) {
     const sy = Math.floor((ty * width) / GRID)
     if (sy < y0 || sy >= y1) continue
     for (let tx = 0; tx < GRID; tx++) {
       const v = rows[(sy - y0) * width + Math.floor((tx * width) / GRID)]
-      const b = v >= 255 ? 0 : Math.min(1, 0.2 + v / 40)
+      const color = palette[v]
       const o = tx * 4
-      row.data[o] = tint[0] * b
-      row.data[o + 1] = tint[1] * b
-      row.data[o + 2] = tint[2] * b
+      row.data[o] = color[0]
+      row.data[o + 1] = color[1]
+      row.data[o + 2] = color[2]
       row.data[o + 3] = 255
     }
     ctx.putImageData(row, 0, ty)
