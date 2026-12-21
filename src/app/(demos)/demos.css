@@ -221,6 +221,21 @@ html:has(.demo-shell) body {
   background: currentColor;
 }
 
+.demo-help-toggle {
+  width: 24px;
+  min-height: 44px;
+  margin-left: 8px;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: color var(--dur-quick) ease;
+}
+
+.demo-help-toggle:hover,
+.demo-help-toggle[aria-expanded='true'] {
+  color: var(--demo-white);
+}
+
 /* ── Stage variant ── */
 
 .demo-main {
@@ -251,12 +266,16 @@ html:has(.demo-shell) body {
 
 .demo-notes-link {
   position: absolute;
-  right: var(--demo-gutter);
+  right: calc(var(--demo-gutter) - 10px);
   bottom: 20px;
   z-index: 4;
   display: inline-flex;
   align-items: center;
   min-height: 44px;
+  padding: 0 10px;
+  /* Its own ground, so it reads over the brightest picture */
+  background: var(--demo-veil);
+  border-radius: var(--radius-control);
   text-decoration: underline;
   text-underline-offset: 4px;
 }
@@ -626,15 +645,19 @@ html:has(.demo-shell) body {
   border-radius: var(--radius-control);
 }
 
+/* One shared key column, so every value starts on the same edge */
 .demo-ledger dl {
   display: grid;
-  gap: 2px;
+  grid-template-columns: minmax(11ch, max-content) minmax(0, auto);
+  justify-content: start;
+  gap: 2px 1.5ch;
   margin: 0;
 }
 
 .demo-ledger dl > div {
-  display: flex;
-  gap: 1.5ch;
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
 }
 
 .demo-ledger dt,
@@ -644,7 +667,7 @@ html:has(.demo-shell) body {
 }
 
 .demo-ledger dt {
-  min-width: 11ch;
+  justify-self: start;
 }
 
 .demo-ledger dd {
@@ -740,7 +763,7 @@ html:has(.demo-shell) body {
   z-index: 30;
   width: min(360px, calc(100% - 32px));
   padding: 18px 22px 8px;
-  background: rgba(0, 0, 0, 0.85);
+  background: rgba(0, 0, 0, 0.92);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--demo-line);
@@ -751,7 +774,7 @@ html:has(.demo-shell) body {
 .demo-help dl {
   display: grid;
   gap: 8px;
-  margin: 0;
+  margin: 0 0 8px;
 }
 
 .demo-help dl > div {
@@ -853,6 +876,13 @@ html:has(.demo-shell) body {
   margin: 0 0 16px;
 }
 
+/* Controls read the same in a column as they do in a rail */
+.demo-scroll-column :is(.demo-field, .demo-toggle, .demo-actions) {
+  color: var(--demo-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .demo-scroll-column h2 {
   margin: 0 0 16px;
   color: var(--demo-white);
@@ -893,8 +923,21 @@ html:has(.demo-shell) body {
     --demo-sheet: 96px;
   }
 
-  .demo-notes-link {
+  /* The stage takes every touch, so this link is the way down to the notes.
+     It shares the sheet's handle row and leaves when the sheet is raised. */
+  .demo-stage:has(.demo-sheet) .demo-notes-link {
+    bottom: 52px;
+    z-index: 6;
+  }
+
+  .demo-stage:has(.demo-sheet:not([data-stop='rest'])) .demo-notes-link,
+  .demo-stage:has(.demo-sheet[data-dragging='true']) .demo-notes-link {
     display: none;
+  }
+
+  /* A raised sheet covers the stage ledger; hide it rather than show through. */
+  .demo-stage:has(.demo-sheet:not([data-stop='rest'])) .demo-ledger-stage {
+    visibility: hidden;
   }
 
   /* Keep Play beside Back, clear of the readouts and the sheet. */
@@ -924,6 +967,11 @@ html:has(.demo-shell) body {
     border-width: 1px 0 0;
     border-radius: var(--radius-rail) var(--radius-rail) 0 0;
     transition: height var(--dur-move) var(--ease);
+  }
+
+  /* Scrolls away with its stage instead of covering the notes */
+  .demo-stage .demo-sheet {
+    position: absolute;
   }
 
   .demo-sheet[data-stop='half'] {

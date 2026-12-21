@@ -9,6 +9,9 @@ const decimals = (step: number) => {
   return text.includes('.') ? text.split('.')[1].length : 0
 }
 
+// Tab also ends with a key-up on the slider, and must not count as a change
+const SLIDER_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End']
+
 interface SliderProps {
   label: string
   value: number
@@ -73,7 +76,7 @@ export function Slider({
         onChange={event => onChange(Number(event.target.value))}
         onKeyDown={onKeyDown}
         onPointerUp={() => onCommit?.(value)}
-        onKeyUp={() => onCommit?.(value)}
+        onKeyUp={event => SLIDER_KEYS.includes(event.key) && onCommit?.(value)}
         onDoubleClick={() => {
           if (defaultValue === undefined) return
           onChange(defaultValue)

@@ -82,6 +82,9 @@ const useReducedMotion = () =>
     () => false
   )
 
+// Space activates these, so it never reaches the pause shortcut from them
+const TAKES_SPACE = 'button, a, summary, input[type="checkbox"], input[type="radio"]'
+
 const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) &&
@@ -131,6 +134,12 @@ export function DemoShell({ children }: { children: ReactNode }) {
     if (isReady) backdrop.current?.pause()
     else backdrop.current?.play()
   }, [isReady])
+  // Stable, so shell re-renders never rebuild the constellation
+  const onBackdropLoaded = useCallback((container?: Container) => {
+    backdrop.current = container
+    // The demo can be ready before the constellation has loaded
+    if (readyRef.current) container?.pause()
+  }, [])
 
   // The loader appears only if boot takes longer than 300 ms
   useEffect(() => {
@@ -157,8 +166,7 @@ export function DemoShell({ children }: { children: ReactNode }) {
       if (key === '[') return router.push(neighbour(demo, -1).route)
       if (key === ']') return router.push(neighbour(demo, 1).route)
       if (key === ' ' && pausable) {
-        // A focused button keeps its own Space
-        if (event.target instanceof HTMLElement && ['BUTTON', 'A'].includes(event.target.tagName)) return
+        if (event.target instanceof HTMLElement && event.target.matches(TAKES_SPACE)) return
         event.preventDefault()
         return setPaused(!paused)
       }
@@ -207,11 +215,7 @@ export function DemoShell({ children }: { children: ReactNode }) {
             <Particles
               id="demo-threshold"
               options={threshold}
-              particlesLoaded={container => {
-                backdrop.current = container
-                // The demo can be ready before the constellation has loaded
-                if (readyRef.current) container?.pause()
-              }}
+              particlesLoaded={onBackdropLoaded}
             />
           </ParticlesProvider>
         </div>
@@ -239,6 +243,15 @@ export function DemoShell({ children }: { children: ReactNode }) {
                 <span className="demo-diamond" aria-hidden="true" />
               </Link>
             ))}
+            <button
+              type="button"
+              className="demo-help-toggle"
+              aria-label="Keyboard shortcuts"
+              aria-expanded={helpOpen}
+              title="Keyboard shortcuts"
+              onClick={() => setHelpOpen(open => !open)}>
+              ?
+            </button>
           </nav>
         </header>
 
@@ -248,7 +261,7 @@ export function DemoShell({ children }: { children: ReactNode }) {
 
         {bootVisible && (
           <div className="demo-boot" role="status">
-            <RubiLoader type="white" height={32} width={32} />
+            <RubiLoader type="white" height={32} width={32} loading="eager" />
             <p>{boot}</p>
           </div>
         )}
@@ -266,11 +279,15 @@ export function DemoShell({ children }: { children: ReactNode }) {
               {pausable && <ShortcutRow keys="Space" label="Pause or play" />}
               <ShortcutRow keys="[ ]" label="Previous or next demo" />
               {shortcuts.map(shortcut => (
-                <ShortcutRow key={shortcut.key} keys={shortcut.key} label={shortcut.label} />
+                <ShortcutRow
+                  key={shortcut.key}
+                  keys={shortcut.key.length === 1 ? shortcut.key.toUpperCase() : shortcut.key}
+                  label={shortcut.label}
+                />
               ))}
               <ShortcutRow keys="?" label="This list" />
             </dl>
-            <button type="button" className="demo-text-button" onClick={() => setHelpOpen(false)}>
+            <button type="button" autoFocus className="demo-text-button" onClick={() => setHelpOpen(false)}>
               Close
             </button>
           </div>
