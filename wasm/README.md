@@ -21,11 +21,14 @@ rename them or change their signatures.
 ### Image primitives
 
 `convolve`, `color_matrix`, `gaussian_blur` and `sobel` work in place on RGBA
-bytes. Edges clamp to the nearest pixel, alpha is never modified, arithmetic is
-f64, results are rounded with `floor(x + 0.5)` and clamped to 0..=255, and each
-call allocates at most one temporary buffer. `src/lib/image-filters.ts` holds the
-JavaScript twins with the same loop order; `src/test/image-filters.test.ts`
-checks the two agree within 1 per channel.
+bytes, a row at a time, keeping only the last few rows in scratch. Edges clamp to
+the nearest pixel and alpha is never modified. Blur uses integer weights summing
+to 32768; convolution and the colour matrix use f64 and skip zero cells; Sobel
+works on integer luma. Results are rounded with `floor(x + 0.5)` and clamped to
+0..=255. The row functions use SIMD, so the module needs WebAssembly SIMD
+(Safari 16.4 or later). `src/lib/image-filters.ts` holds the JavaScript twins
+with the same algorithm; `src/test/image-filters.test.ts` checks the two agree
+within 1 per channel.
 
 ### Benchmark workloads
 

@@ -1,7 +1,7 @@
 import nodeCrypto from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { mulberry32 } from '@/lib/bench'
-import { getWorkload, runRace, sha256Js } from '@/lib/bench-workloads'
+import { getWorkload, sha256Js, workloads } from '@/lib/bench-workloads'
 import { loadWasmFromDisk } from './helpers/wasm-from-disk'
 
 const wasm = await loadWasmFromDisk()
@@ -53,16 +53,19 @@ describe.skipIf(!hasBinary)('JavaScript twins agree with the Rust binary', () =>
   })
 })
 
-describe('runRace', () => {
-  it('gives lanes equal time, so the cheaper engine finishes first', async () => {
-    let t = 0
-    const lane = (cost: number) => ({ units: 100, step: () => { t += cost }, snapshot: () => null })
-    const events: [string, number][] = []
-    await runRace([{ side: 'rust', lane: lane(1) }, { side: 'js', lane: lane(4) }], (side, f) => events.push([side, f]), () => t, 8)
-    const rustDone = events.findIndex(([s, f]) => s === 'rust' && f === 1)
-    const jsBefore = events.slice(0, rustDone).filter(([s]) => s === 'js').pop()!
-    expect(rustDone).toBeGreaterThan(0)
-    expect(jsBefore[1]).toBeLessThan(1)
-    expect(events.at(-1)).toEqual(['js', 1])
+describe.skipIf(!hasBinary)('recordings', () => {
+  const recorded = workloads.filter(w => w.record)
+
+  it.each(recorded.map(w => [w.id, w] as const))('%s ends on the same picture for both engines', (_id, w) => {
+    const size = w.minSize
+    const [rust, js] = (['rust', 'js'] as const).map(side => w.record!(size, side, wasm))
+    expect(rust.kind).toBe(js.kind)
+    for (const [key, value] of Object.entries(rust)) {
+      const other = (js as Record<string, unknown>)[key]
+      if (value instanceof Float32Array) {
+        const far = value.findIndex((v, i) => Math.abs(v - (other as Float32Array)[i]) > 1e-3)
+        expect(far).toBe(-1)
+      } else expect(other).toEqual(value)
+    }
   })
 })

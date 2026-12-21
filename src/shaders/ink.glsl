@@ -1,72 +1,83 @@
-// Ink: layered noise dragged along a made-up
-// flow that whirls around the pointer. Nothing is
-// kept from one frame to the next, so this is a
-// drawing of a liquid and not a simulation of
-// one. Press and drag to move the whirl.
-uniform float flow; // @slider 0 3 1
-uniform float swirl; // @slider 0 2 0.8
-uniform float density; // @slider 0.2 2 1.2
+// Ink: drops on still water, the way paper is
+// marbled. Each new drop pushes the older rings
+// outwards. Nothing is stored: a pixel works
+// back through the drops to find its colour.
+// Press and drag to twist the rings.
+uniform float flow; // @slider 0 2 0.6
+uniform float twist; // @slider 0 2 0.7
+uniform float size; // @slider 0.1 0.4 0.22
+uniform vec3 accent; // @color 0.72 0.31 0.14
 
-float hash(vec2 p) {
-  float h = dot(p, vec2(12.9898, 78.233));
-  return fract(sin(h) * 43758.5453);
-}
+const float DROPS = 30.0;
+const float SECONDS = 1.2;
 
-float noise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  float low = mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x);
-  float high = mix(
-    hash(i + vec2(0.0, 1.0)), hash(i + 1.0), f.x);
-  return mix(low, high, f.y);
-}
-
-// Four octaves, each twice as fine and half as strong
-float layers(vec2 p) {
-  float value = 0.0, strength = 0.5;
-  for (int i = 0; i < 4; i++) {
-    value += strength * noise(p);
-    p *= 2.0;
-    strength *= 0.5;
-  }
-  return value;
-}
-
-// The made-up flow: a whirl that is fastest near the
-// pointer, plus turbulence
-vec2 velocityAt(vec2 p, vec2 pointer) {
-  vec2 away = p - pointer;
-  vec2 whirl = vec2(-away.y, away.x);
-  whirl /= 3.0 * dot(away, away) + 0.1;
-  float angle = layers(p * 3.0 + iTime * 0.1 * flow);
-  angle *= 12.566;
-  return swirl * whirl + 0.5 * vec2(cos(angle), sin(angle));
+vec2 hash(float n) {
+  vec3 p = n * vec3(0.1031, 0.1030, 0.0973);
+  p = fract(p);
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.xx + p.yz) * p.zy);
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
-  vec2 p = fragCoord / iResolution.y;
-  vec2 pointer = iMouse.xy / iResolution.y;
-  if (iMouse.xy == vec2(0.0)) {
-    pointer = 0.5 * iResolution.xy / iResolution.y;
-    pointer += 0.2 * vec2(cos(iTime * 0.2), sin(iTime * 0.3));
+  fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+  vec2 p = (fragCoord - iFocus.xy) / iFocus.z;
+  // No drop has spread further than this
+  if (length(p) > 1.0 + 4.0 * size + 0.5 * flow) return;
+
+  // A whirl turns the sheet, most at its centre
+  vec2 whirl = 0.5 * vec2(
+    cos(iTime * 0.17), sin(iTime * 0.23));
+  if (iMouse.xy != vec2(0.0)) {
+    whirl = (iMouse.xy - iFocus.xy) / iFocus.z;
   }
+  vec2 off = p - whirl;
+  float turn = exp(-2.2 * dot(off, off));
+  turn *= 2.6 * twist;
+  float c = cos(turn), s = sin(turn);
+  p = whirl + mat2(c, s, -s, c) * off;
 
-  // Look upstream, in three short steps, for the ink
-  // that has arrived here
-  vec2 from = p;
-  for (int i = 0; i < 3; i++) {
-    from -= 0.05 * velocityAt(from, pointer);
+  float now = iTime / SECONDS + 60.0;
+  vec3 colour = vec3(0.0);
+  float clear = 1.0;
+  for (float i = 0.0; i < DROPS; i++) {
+    float n = floor(now) - i;
+    float age = now - n;
+    // Undo the drift since the next drop fell
+    vec2 wave = vec2(3.1, 2.7) * p.yx;
+    wave += vec2(0.11, -0.13) * n;
+    p -= 0.045 * flow * min(age, 1.0) * sin(wave);
+
+    // Six drops on one spot, then on to the next
+    float spot = floor(n / 6.0) * 2.4;
+    vec2 at = 0.25 * vec2(cos(spot), sin(spot));
+    vec2 d = p - at;
+    float far = length(d) + 0.0001;
+    vec2 seed = hash(n);
+    float r = size * (0.8 + 0.4 * seed.x);
+    r *= sqrt(smoothstep(0.0, 2.0, age)) + 0.001;
+
+    // The edge is a pixel wide, and ink squeezed
+    // much thinner than a pixel drops out
+    float soft = fwidth(far) + 0.0001;
+    float inside = smoothstep(r + soft, r - soft, far);
+    inside *= smoothstep(0.7 * r, 0.2 * r, soft);
+
+    // Every other drop is clear water
+    if (mod(n, 2.0) == 1.0) {
+      vec3 ink = vec3(0.82, 0.8, 0.76);
+      ink *= 0.35 + 0.65 * seed.x;
+      if (seed.y > 0.75) ink = accent;
+      // Pigment gathers at the rim of a drop
+      float rim = min(far / r, 1.0);
+      ink *= 0.1 + 0.9 * rim * rim * rim;
+      ink *= smoothstep(DROPS, 0.6 * DROPS, i);
+      colour += clear * inside * ink;
+    }
+    clear *= 1.0 - inside;
+    if (clear < 0.004) break;
+    // Undo the push this drop gave the others
+    float push = 1.0 - r * r / (far * far);
+    p = at + d * sqrt(max(push, 0.0));
   }
-  float ink = layers(from * 4.0 + iTime * 0.15 * flow);
-  ink = density * smoothstep(0.4, 0.85, ink);
-
-  // Bone where the flow is slow, colour where it is fast
-  vec2 velocity = velocityAt(p, pointer);
-  float pace = clamp(0.5 * length(velocity) - 0.2, 0.0, 1.0);
-  float phase = atan(velocity.y, velocity.x) + iTime * 0.5;
-  vec3 sheen = 0.5 + 0.5 * sin(phase + vec3(0.0, 2.094, 4.188));
-  vec3 colour = ink * mix(vec3(0.82), sheen, pace);
-
-  colour = colour / (colour + 0.9);
-  fragColor = vec4(pow(colour, vec3(0.4545)), 1.0);
+  fragColor.rgb = pow(colour, vec3(0.4545));
 }

@@ -1,13 +1,15 @@
 #version 300 es
 precision highp float;
 
-layout(location = 0) in vec4 a_state;
-layout(location = 1) in vec2 a_home;
-layout(location = 2) in float a_seed;
+layout(location = 0) in vec4 a_state; // position.xy, velocity.zw
+layout(location = 1) in vec3 a_home; // position.xy, tone
+layout(location = 2) in vec3 a_before; // the home before this one
 
+uniform vec4 u_view; // stage = frame * zw + xy
 uniform float u_aspect;
-uniform float u_size;
+uniform float u_size; // backing pixels
 uniform float u_alpha;
+uniform float u_since; // seconds since the homes last changed
 uniform int u_palette; // 0 bone, 1 velocity, 2 spectrum
 uniform vec3 u_bone;
 uniform vec3 u_teal;
@@ -22,17 +24,20 @@ vec3 hsv(float h, float s, float v) {
 }
 
 void main() {
+  float speed = length(a_state.zw);
+  // Tone and hue belong to the home, and turn to the new one's on the way there
+  vec3 home = mix(a_before, a_home, smoothstep(0.0, 1.2, u_since));
+  float tone = home.z;
   vec3 color = u_bone;
   if (u_palette == 1) {
-    float t = smoothstep(0.05, 1.2, length(a_state.zw)) * 3.0;
-    color = t < 1.0 ? mix(u_bone, u_teal, t) : t < 2.0 ? mix(u_teal, u_amber, t - 1.0) : mix(u_amber, u_pink, min(t - 2.0, 1.0));
+    // Each colour is a fivefold step in speed
+    float t = clamp(log2(max(speed, 1e-5) / 0.02) / log2(5.0), 0.0, 3.0);
+    color = t < 1.0 ? mix(u_bone, u_teal, t) : t < 2.0 ? mix(u_teal, u_amber, t - 1.0) : mix(u_amber, u_pink, t - 2.0);
   } else if (u_palette == 2) {
-    color = hsv(atan(a_home.y, a_home.x) / 6.2831853 + length(a_home) * 0.3, 0.55, 0.95);
+    color = hsv(atan(home.y, home.x + 1e-6) / 6.2831853 + length(home.xy) * 0.3, 0.6, 1.0);
   }
-  float speed = smoothstep(0.08, 1.0, length(a_state.zw));
-  float glint = smoothstep(0.98, 1.0, a_seed);
-  float light = clamp(0.94 + dot(a_home, vec2(-0.42, 0.32)), 0.42, 1.4);
-  v_color = color * u_alpha * (light + speed + glint);
-  gl_Position = vec4(a_state.x / u_aspect, a_state.y, 0.0, 1.0);
-  gl_PointSize = u_size * (0.84 + 0.38 * a_seed + 1.1 * glint + 0.32 * speed);
+  v_color = color * u_alpha * (tone + 0.8 * smoothstep(0.15, 1.5, speed));
+  vec2 stage = a_state.xy * u_view.zw + u_view.xy;
+  gl_Position = vec4(stage.x / u_aspect, stage.y, 0.0, 1.0);
+  gl_PointSize = u_size * (0.75 + 0.5 * tone);
 }

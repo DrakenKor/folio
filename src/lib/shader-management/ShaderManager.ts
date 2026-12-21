@@ -15,6 +15,8 @@ interface UniformInfo {
 // GL_INT, GL_BOOL, and the sampler types
 const INTEGER_TYPES = new Set([0x1404, 0x8b56, 0x8b5e, 0x8b60, 0x8b5f, 0x8dc1])
 
+const MAX_CACHED = 32
+
 // djb2 over the source: the cache key, so an edited shader recompiles
 const hashSource = (source: string): string => {
   let hash = 5381
@@ -29,17 +31,23 @@ export class ShaderManager {
   private programs: Map<string, WebGLProgram> = new Map()
   private shaderCache: Map<string, WebGLShader> = new Map()
   private uniforms: Map<string, Map<string, UniformInfo>> = new Map()
+  // The latest prepareProgram call for each id
+  private tickets: Map<string, number> = new Map()
 
   constructor(gl: GL) {
     this.gl = gl
   }
 
+  private cacheKey(source: string, type: ShaderType): string {
+    return `${type}:${hashSource(source)}:${source.length}`
+  }
+
   /**
-   * Compile a shader from source code, reusing an identical one if cached
+   * Hand a source to the driver, reusing an identical shader if cached. The
+   * result is not known to be good until checkShader has passed it.
    */
-  private compileShader(source: string, type: ShaderType): WebGLShader {
-    const cacheKey = `${type}:${hashSource(source)}:${source.length}`
-    const cached = this.shaderCache.get(cacheKey)
+  private startShader(source: string, type: ShaderType): WebGLShader {
+    const cached = this.shaderCache.get(this.cacheKey(source, type))
     if (cached) return cached
 
     const shader = this.gl.createShader(
@@ -51,6 +59,21 @@ export class ShaderManager {
 
     this.gl.shaderSource(shader, source)
     this.gl.compileShader(shader)
+    return shader
+  }
+
+  /**
+   * Cache a shader that compiled, or delete it and throw the driver's log.
+   * Waits for the driver if it is still compiling.
+   */
+  private checkShader(shader: WebGLShader, source: string, type: ShaderType): void {
+    const cacheKey = this.cacheKey(source, type)
+    const cached = this.shaderCache.get(cacheKey)
+    if (cached) {
+      // Two calls started the same source at once: one copy is enough
+      if (cached !== shader) this.gl.deleteShader(shader)
+      return
+    }
 
     if (!this.gl.getShaderParameter(shader, this.gl.COMPILE_STATUS)) {
       const error = this.gl.getShaderInfoLog(shader)
@@ -59,7 +82,49 @@ export class ShaderManager {
     }
 
     this.shaderCache.set(cacheKey, shader)
+    // Every edit to a source adds an entry. A deleted shader lives on for as
+    // long as a program it is attached to.
+    const [oldest] = this.shaderCache
+    if (this.shaderCache.size > MAX_CACHED) {
+      this.gl.deleteShader(oldest[1])
+      this.shaderCache.delete(oldest[0])
+    }
+  }
+
+  private compileShader(source: string, type: ShaderType): WebGLShader {
+    const shader = this.startShader(source, type)
+    this.checkShader(shader, source, type)
     return shader
+  }
+
+  private startProgram(vertexShader: WebGLShader, fragmentShader: WebGLShader): WebGLProgram {
+    const program = this.gl.createProgram()
+    if (!program) {
+      throw new ShaderCompilationError('Failed to create shader program')
+    }
+
+    this.gl.attachShader(program, vertexShader)
+    this.gl.attachShader(program, fragmentShader)
+    this.gl.linkProgram(program)
+    return program
+  }
+
+  /**
+   * Put a linked program behind an id. The program it replaces is deleted only
+   * once the new one is known to be good.
+   */
+  private installProgram(id: string, program: WebGLProgram): void {
+    if (!this.gl.getProgramParameter(program, this.gl.LINK_STATUS)) {
+      const error = this.gl.getProgramInfoLog(program)
+      this.gl.deleteProgram(program)
+      throw new ShaderCompilationError(`Program linking failed: ${error}`)
+    }
+
+    const existing = this.programs.get(id)
+    if (existing) this.gl.deleteProgram(existing)
+
+    this.programs.set(id, program)
+    this.cacheUniforms(id, program)
   }
 
   /**
@@ -74,29 +139,49 @@ export class ShaderManager {
   ): WebGLProgram {
     const vertexShader = this.compileShader(vertexSource, 'vertex')
     const fragmentShader = this.compileShader(fragmentSource, 'fragment')
-
-    const program = this.gl.createProgram()
-    if (!program) {
-      throw new ShaderCompilationError('Failed to create shader program')
-    }
-
-    this.gl.attachShader(program, vertexShader)
-    this.gl.attachShader(program, fragmentShader)
-    this.gl.linkProgram(program)
-
-    if (!this.gl.getProgramParameter(program, this.gl.LINK_STATUS)) {
-      const error = this.gl.getProgramInfoLog(program)
-      this.gl.deleteProgram(program)
-      throw new ShaderCompilationError(`Program linking failed: ${error}`)
-    }
-
-    const existing = this.programs.get(id)
-    if (existing) this.gl.deleteProgram(existing)
-
-    this.programs.set(id, program)
-    this.cacheUniforms(id, program)
-
+    const program = this.startProgram(vertexShader, fragmentShader)
+    this.installProgram(id, program)
     return program
+  }
+
+  /**
+   * createProgram without holding up the page: the driver compiles on its own
+   * threads while the program behind the id, if any, stays in use. Resolves to
+   * false if a later call for the same id, or dispose, overtook this one.
+   */
+  async prepareProgram(id: string, vertexSource: string, fragmentSource: string): Promise<boolean> {
+    const ticket = (this.tickets.get(id) ?? 0) + 1
+    this.tickets.set(id, ticket)
+
+    const parallel = this.gl.getExtension('KHR_parallel_shader_compile')
+    if (!parallel) {
+      this.createProgram(id, vertexSource, fragmentSource)
+      return true
+    }
+
+    const vertexShader = this.startShader(vertexSource, 'vertex')
+    const fragmentShader = this.startShader(fragmentSource, 'fragment')
+    const program = this.startProgram(vertexShader, fragmentShader)
+    // Asked any other question, the driver would finish before it answered. A
+    // lost context answers null, and never completes.
+    while (this.gl.getProgramParameter(program, parallel.COMPLETION_STATUS_KHR) === false) {
+      await new Promise(resolve => setTimeout(resolve))
+    }
+
+    try {
+      this.checkShader(vertexShader, vertexSource, 'vertex')
+      this.checkShader(fragmentShader, fragmentSource, 'fragment')
+    } catch (error) {
+      this.gl.deleteProgram(program)
+      if (this.tickets.get(id) !== ticket) return false
+      throw error
+    }
+    if (this.tickets.get(id) !== ticket) {
+      this.gl.deleteProgram(program)
+      return false
+    }
+    this.installProgram(id, program)
+    return true
   }
 
   /**
@@ -159,10 +244,10 @@ export class ShaderManager {
     const known = this.uniforms.get(programId)
     if (!known) return
 
-    Object.entries(uniforms).forEach(([name, value]) => {
+    for (const name in uniforms) {
       const uniform = known.get(name)
-      if (uniform) this.setUniform(uniform, value)
-    })
+      if (uniform) this.setUniform(uniform, uniforms[name])
+    }
   }
 
   /**
@@ -247,5 +332,6 @@ export class ShaderManager {
     this.programs.clear()
     this.shaderCache.clear()
     this.uniforms.clear()
+    this.tickets.clear()
   }
 }

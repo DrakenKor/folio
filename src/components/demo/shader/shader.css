@@ -1,3 +1,31 @@
+/* A new shader fades up from the last one's dark */
+.demo-shell .demo-stage .shader-canvas[data-switching='true'] {
+  opacity: 0;
+  transition-duration: 120ms;
+}
+
+/* Some shaders are bright to the edges: the bar and the Notes link keep a
+   dark ground of their own */
+.shader-stage::before {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+  height: calc(var(--demo-bar) + 32px);
+  background: linear-gradient(rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0.4) 55%, transparent);
+  content: '';
+  pointer-events: none;
+  transition: opacity var(--dur-move) var(--ease);
+}
+
+.demo-shell[data-chrome='hidden'] .shader-stage::before {
+  opacity: 0;
+}
+
+/* The readouts have nothing to say until the first frame */
+.demo-shell[data-ready='false'] .shader-stage .demo-ledger {
+  opacity: 0;
+}
+
 /* The source floats over its own output: a panel on the left, on the veil */
 
 .shader-panel {
@@ -59,32 +87,28 @@
 .shader-editor {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden auto;
   overscroll-behavior: contain;
   border-top: 1px solid var(--demo-line);
   border-bottom: 1px solid var(--demo-line);
 }
 
-.shader-editor:focus-within {
-  border-color: var(--demo-dim);
-}
-
 .shader-editor-sheet {
   position: relative;
-  width: max-content;
-  min-width: 100%;
   min-height: 100%;
 }
 
+/* Both layers wrap, and wrap alike: long lines never hide to the right */
 .shader-editor-code,
-.shader-editor-input {
+.shader-editor .shader-editor-input {
   margin: 0;
-  padding: 10px 18px 14px 54px;
+  padding: 10px 12px 14px 50px;
   font: 400 13px/20px var(--font-demo-mono), 'JetBrains Mono', 'Fira Code', 'Courier New', monospace;
   font-variant-ligatures: none;
   letter-spacing: 0;
   tab-size: 2;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
   border: 0;
   border-radius: 0;
 }
@@ -98,17 +122,34 @@
 .shader-editor-line {
   position: relative;
   display: block;
-  height: 20px;
+  min-height: 20px;
 }
 
 .shader-editor-line::before {
   position: absolute;
-  left: -54px;
-  width: 38px;
+  left: -50px;
+  width: 34px;
   color: var(--demo-dim);
   text-align: right;
   content: counter(shader-line);
   counter-increment: shader-line;
+}
+
+/* The entrance: lines write themselves in from the top, over 600 ms. The
+   clip starts left of the box, where the line numbers are. */
+.shader-editor[data-entering='true'] .shader-editor-line {
+  animation: shader-write 160ms steps(16) both;
+  animation-delay: calc(min(var(--line), 40) * 11ms);
+}
+
+@keyframes shader-write {
+  from {
+    clip-path: inset(0 100% 0 -50px);
+  }
+
+  to {
+    clip-path: inset(0 0 0 -50px);
+  }
 }
 
 /* A line the compiler rejected */
@@ -162,6 +203,7 @@
 /* Under the editor: the compiler's message, or a hint */
 .shader-status {
   flex: none;
+  min-height: 40px;
   max-height: 132px;
   padding: 10px 18px 12px;
   overflow-y: auto;
@@ -178,25 +220,55 @@
   margin-top: 4px;
 }
 
-.shader-status a {
+.shader-status a,
+.shader-status button {
   color: var(--demo-white);
   text-decoration: underline;
   text-underline-offset: 4px;
 }
 
+.shader-status button {
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
 /* ── Rail extras ── */
 
+/* What the page offers every shader, below what this one asks for */
+.shader-transport {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  border-top: 1px solid var(--demo-line);
+}
+
 .shader-readout {
+  min-height: 64px;
   padding-top: 10px;
+}
+
+/* Buttons that change their words keep their width */
+.shader-pause {
+  min-width: 5ch;
+}
+
+.shader-copy {
+  min-width: 11ch;
 }
 
 .shader-color {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   min-height: 44px;
   cursor: pointer;
+}
+
+.shader-color output {
+  margin-left: auto;
+  color: var(--demo-white);
 }
 
 .shader-color input {
@@ -265,6 +337,30 @@
   border: 0;
 }
 
+/* ── Narrow windows: a wider panel and a smaller face, so lines still fit ── */
+
+@media (min-width: 768px) and (max-width: 1023px) {
+  .shader-panel {
+    width: calc(46% - var(--demo-gutter));
+  }
+
+  .shader-editor-code,
+  .shader-editor .shader-editor-input {
+    padding-left: 44px;
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  .shader-editor-line {
+    min-height: 18px;
+  }
+
+  .shader-editor-line::before {
+    left: -44px;
+    width: 30px;
+  }
+}
+
 /* ── Phones: the editor is the sheet's second tab ── */
 
 @media (max-width: 767px) {
@@ -281,7 +377,7 @@
     margin: 0 -18px;
   }
 
-  /* The sheet scrolls down the page of code; the editor only scrolls sideways */
+  /* The sheet scrolls; the editor is as tall as its text */
   .shader-sheet-source .shader-editor {
     flex: none;
   }

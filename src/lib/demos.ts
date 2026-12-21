@@ -40,7 +40,7 @@ export const demos: DemoEntry[] = [
     slug: 'timeline',
     route: '/timeline-demo',
     title: 'Career timeline',
-    line: 'Nine years of work wound around a helix.',
+    line: 'My work since 2017, wound around a helix.',
     variant: 'scroll'
   },
   {

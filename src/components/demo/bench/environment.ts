@@ -1,7 +1,6 @@
 export interface Environment {
   browser: string
   cores: string
-  timer: number | null
   simd: boolean
   noWorker: boolean
 }
@@ -17,26 +16,11 @@ export function shortBrowser(ua: string): string {
   return os ? `${name} on ${os}` : name
 }
 
-// The smallest non-zero step performance.now() takes over a short spin.
-export function timerResolution(): number | null {
-  const start = performance.now()
-  let last = start
-  let smallest = Infinity
-  for (let t = start; t - start < 25; t = performance.now()) {
-    if (t > last) {
-      smallest = Math.min(smallest, t - last)
-      last = t
-    }
-  }
-  return Number.isFinite(smallest) ? smallest : null
-}
-
-export function readEnvironment(noWorker: boolean): Environment {
+export function readEnvironment(): Environment {
   return {
     browser: shortBrowser(navigator.userAgent),
     cores: navigator.hardwareConcurrency ? String(navigator.hardwareConcurrency) : 'not reported',
-    timer: timerResolution(),
     simd: typeof WebAssembly !== 'undefined' && WebAssembly.validate(SIMD_MODULE),
-    noWorker,
+    noWorker: typeof Worker === 'undefined',
   }
 }

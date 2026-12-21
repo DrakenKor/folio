@@ -1,7 +1,7 @@
 'use client'
 
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Stage, useDemoShell } from '@/components/demo/DemoShell'
+import { Stage, useDemoShell, useShortcut } from '@/components/demo/DemoShell'
 import { Ledger, LedgerRow } from '@/components/demo/Ledger'
 import { Notes, NotesSection, NotesSource } from '@/components/demo/Notes'
 import { Rail, useIsPhone } from '@/components/demo/Rail'
@@ -9,326 +9,268 @@ import { Actions, Button, Segmented, Select, Slider } from '@/components/demo/co
 import { useStage } from '@/hooks/useStage'
 import { verdict } from '@/lib/bench'
 import { FilterId, filterCall } from '@/lib/image-filters'
-import type { Engine } from '@/lib/image.worker'
+import { BlurWeights, ColourMatrix } from './FilterNumbers'
+import { FILTERS, FilterStrip } from './FilterStrip'
 import { KernelGrid, KernelState, kernelOf } from './KernelGrid'
 import { Seam, lensSize } from './Seam'
 import { Sweep } from './Sweep'
-import { ImageClient, MAX_EDGE, PREVIEW_EDGE, Rect, RunResult, WorkerStatus, decode, edgeSize, fit, readPixels, testChart } from './pipeline'
+import { ImageClient, Job, MAX_EDGE, Times, WorkerStatus, decode, place, testChart } from './pipeline'
 import './image.css'
 
-type Source = 'portrait' | 'chart' | 'upload' | 'camera'
-type Sample = 'portrait' | 'chart'
+type Source = 'portrait' | 'chart' | 'camera' | 'upload'
 
 interface Display {
-  orig: ImageBitmap
-  // The original is owned by a camera frame; samples and uploads are shared
-  ownsOrig: boolean
-  filt: ImageBitmap | null
+  original: ImageBitmap
+  filtered: ImageBitmap | null
 }
 
-function drawSplit(ctx: CanvasRenderingContext2D, d: Display, x: number, y: number, w: number, h: number, cut: number) {
-  const paint = (bitmap: ImageBitmap, left: number, width: number) => {
-    ctx.save()
-    ctx.beginPath()
-    ctx.rect(left, y, width, h)
-    ctx.clip()
-    ctx.drawImage(bitmap, x, y, w, h)
-    ctx.restore()
-  }
-  paint(d.orig, x, d.filt ? cut - x : w)
-  if (d.filt) paint(d.filt, cut, x + w - cut)
+interface Message {
+  text: string
+  failed: boolean
 }
-
-interface Stats {
-  w: number
-  h: number
-  rustMs: number | null
-  jsMs: number | null
-  maxError: number | null
-  preview: boolean
-}
-
-const FILTERS: { id: FilterId; label: string }[] = [
-  { id: 'blur', label: 'Blur' },
-  { id: 'sharpen', label: 'Sharpen' },
-  { id: 'edges', label: 'Edges' },
-  { id: 'emboss', label: 'Emboss' },
-  { id: 'greyscale', label: 'Greyscale' },
-  { id: 'sepia', label: 'Sepia' },
-  { id: 'invert', label: 'Invert' },
-  { id: 'brightness', label: 'Brightness' },
-  { id: 'contrast', label: 'Contrast' },
-  { id: 'custom', label: 'Custom kernel' }
-]
 
 const AMOUNTS: Partial<Record<FilterId, { label: string; min: number; max: number; step: number; def: number; unit?: string }>> = {
   blur: { label: 'Radius', min: 0, max: 32, step: 1, def: 6, unit: ' px' },
   sharpen: { label: 'Strength', min: 0, max: 3, step: 0.1, def: 1 },
-  brightness: { label: 'Brightness', min: -1, max: 1, step: 0.05, def: 0 },
-  contrast: { label: 'Contrast', min: -1, max: 1, step: 0.05, def: 0 },
-  emboss: { label: 'Depth', min: 0, max: 4, step: 0.1, def: 1 }
+  emboss: { label: 'Depth', min: 0, max: 4, step: 0.1, def: 1 },
+  brightness: { label: 'Brightness', min: -1, max: 1, step: 0.05, def: 0.25 },
+  contrast: { label: 'Contrast', min: -1, max: 1, step: 0.05, def: 0.5 }
 }
 
-const DEFAULTS = Object.fromEntries(FILTERS.map(f => [f.id, AMOUNTS[f.id]?.def ?? 0])) as Record<FilterId, number>
+const DEFAULT_AMOUNTS = Object.fromEntries(FILTERS.map(f => [f.id, AMOUNTS[f.id]?.def ?? 0])) as Record<FilterId, number>
 
-const ALT: Record<Source, string> = {
-  portrait: 'Portrait: a bold black and cream graphic of a bearded face made of swirling shapes',
-  chart: 'Test chart: colour bars, a greyscale ramp, fine line pairs, a zone plate and a checkerboard',
-  upload: 'Your image',
-  camera: 'Live view from your camera'
+// The first kernel under "Custom kernel": the centre against its eight neighbours, which draws outlines
+const OUTLINE: KernelState = { size: 3, cells: ['-1', '-1', '-1', '-1', '8', '-1', '-1', '-1', '-1'], divisor: '1' }
+const SOBEL: KernelState = { size: 3, cells: ['-1', '0', '1', '-2', '0', '2', '-1', '0', '1'], divisor: '1' }
+
+const SOURCES: Record<Source, { label: string; alt: string }> = {
+  portrait: { label: 'Portrait', alt: 'Portrait: a bold black and cream graphic of a bearded face made of swirling shapes' },
+  chart: { label: 'Test chart', alt: 'Test chart: colour bars, greyscale ramps, line pairs, a zone plate, a hue sweep and a checkerboard' },
+  camera: { label: 'Camera', alt: 'Live view from your camera' },
+  upload: { label: 'Your picture', alt: 'Your picture' }
 }
 
-const SAMPLE_OPTIONS = [
-  { value: 'portrait' as const, label: 'Portrait' },
-  { value: 'chart' as const, label: 'Test chart' },
-  { value: 'upload' as const, label: 'Upload' },
-  { value: 'camera' as const, label: 'Camera' }
-]
+const CAPTIONS: Partial<Record<FilterId, string>> = {
+  sharpen: 'Each pixel against its neighbours. Edit a number to make it yours.',
+  edges: 'Run as shown and on its side. Edit a number to run your own.',
+  emboss: 'Lit from one corner. Edit a number to make it yours.',
+  custom: 'Neighbours times these numbers, added up, over the divisor.'
+}
 
-const EMPTY = 'Drop a photo here, or pick a sample.'
-const INSET_TOP = 64
-// Desktop keeps the image left of the rail and above the strip; phones also clear the ledger
-const INSET_BOTTOM = 60
-const INSET_BOTTOM_PHONE = 172
-const RAIL_RESERVE = 360
+const DEFAULT_EDGE = 2048
+// Original size, which decoding has capped at 4096 px
+const ORIGINAL = 0
+const MESSAGE_MS = 8000
+// How long a new picture waits for its filter before it is shown without one
+const PATIENCE_MS = 200
 const CAMERA_WINDOW = 30
 
-const cell = (n: number) => String(Number(n.toFixed(4)))
-
-// The grid a filter shows when the visitor has not edited one
-function gridFor(filter: FilterId, amount: number): KernelState {
-  const make = (cells: number[], divisor = 1): KernelState => ({ size: 3, cells: cells.map(cell), divisor: String(divisor) })
-  switch (filter) {
-    case 'blur':
-      return make([1, 2, 1, 2, 4, 2, 1, 2, 1], 16)
-    case 'edges':
-      return make([-1, 0, 1, -2, 0, 2, -1, 0, 1])
-    case 'sharpen':
-    case 'emboss': {
-      const call = filterCall(filter, amount)
-      return make(call.primitive === 'convolve' ? call.kernel : [])
-    }
-    default:
-      return make([0, 0, 0, 0, 1, 0, 0, 0, 0])
-  }
-}
-
-const CAPTION: Partial<Record<FilterId, string>> = {
-  custom: 'Each output pixel is the weighted sum of its neighbours, divided by the divisor.',
-  edges: 'Edges runs this kernel and its transpose, then combines the two into one magnitude.',
-  blur: 'Blur runs a separable Gaussian. This grid is the 3x3 kernel that approximates a small blur.',
-  sharpen: 'The kernel this filter runs. Edit a cell to change it.',
-  emboss: 'The kernel this filter runs. Edit a cell to change it.'
-}
-const COLOUR_CAPTION = 'This filter is a colour matrix, not a kernel. Edit a cell to run the grid instead.'
-
-const layoutBox = (cssWidth: number, cssHeight: number, phone: boolean): Rect => ({
-  x: 0,
-  y: INSET_TOP,
-  w: phone ? cssWidth : cssWidth - RAIL_RESERVE,
-  h: cssHeight - INSET_TOP - (phone ? INSET_BOTTOM_PHONE : INSET_BOTTOM)
-})
-
+const kernelState = (cells: number[]): KernelState => ({ size: 3, cells: cells.map(n => String(Number(n.toFixed(4)))), divisor: '1' })
 const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length
+const formatMs = (ms: number) => (ms < 0.05 ? 'under 0.1 ms' : `${ms.toFixed(1)} ms`)
 
-const formatBytes = (bytes: number) => `${(bytes / 1024).toFixed(1)} KB`
+// The original left of the cut and the filtered picture right of it
+function drawSplit(ctx: CanvasRenderingContext2D, d: Display, x: number, y: number, w: number, h: number, cut: number) {
+  const paint = (bitmap: ImageBitmap, left: number, width: number) => {
+    if (width <= 0) return
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(left, y, width, h)
+    ctx.clip()
+    // Pixels enlarged this far are shown as pixels
+    ctx.imageSmoothingEnabled = w / bitmap.width < 6
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(bitmap, x, y, w, h)
+    ctx.restore()
+  }
+  paint(d.original, x, d.filtered ? cut - x : w)
+  if (d.filtered) paint(d.filtered, cut, x + w - cut)
+}
 
 export function ImageFilters() {
-  const { reducedMotion } = useDemoShell()
+  const { reducedMotion, chromeHidden, setBoot } = useDemoShell()
   const [source, setSource] = useState<Source>('portrait')
-  const [bitmaps, setBitmaps] = useState<Partial<Record<Source, ImageBitmap>>>({})
-  const [engine, setEngine] = useState<Engine>('both')
+  const [pictures, setPictures] = useState<Partial<Record<Source, ImageBitmap>>>({})
+  const [engine, setEngine] = useState<Job['engine']>('both')
   const [filter, setFilter] = useState<FilterId>('blur')
-  const [amounts, setAmounts] = useState(DEFAULTS)
-  const [custom, setCustom] = useState<KernelState | null>(null)
-  const [size, setSize] = useState(2048)
-  const [tick, setTick] = useState(0)
+  const [amounts, setAmounts] = useState(DEFAULT_AMOUNTS)
+  const [custom, setCustom] = useState(OUTLINE)
+  const [edge, setEdge] = useState(DEFAULT_EDGE)
+  const [released, setReleased] = useState(0)
+  const [home, setHome] = useState(0)
   const [worker, setWorker] = useState<WorkerStatus | null>(null)
-  const [stats, setStats] = useState<Stats | null>(null)
-  const [cameraSize, setCameraSize] = useState<{ w: number; h: number } | null>(null)
-  const [seamActive, setSeamActive] = useState(false)
-  const [note, setNote] = useState<string | null>(null)
-  const [loadFailed, setLoadFailed] = useState(false)
+  const [times, setTimes] = useState<Times | null>(null)
+  // Size of the original on screen, which a change of source leaves until its replacement is drawn
+  const [shown, setShown] = useState<{ w: number; h: number } | null>(null)
+  const [filtered, setFiltered] = useState(false)
+  const [message, setMessage] = useState<Message | null>(null)
+  const [dropping, setDropping] = useState(false)
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const client = useRef<ImageClient | null>(null)
   const display = useRef<Display | null>(null)
   const lens = useRef<HTMLCanvasElement>(null)
-  const seam = useRef({ x: 0.5, y: 0.5 })
+  const seam = useRef({ x: 1, y: 0.5 })
   const dragging = useRef(false)
-  const previous = useRef<Source>('portrait')
-  const shown = useRef(0)
-  const pixels = useRef<{ bitmap: ImageBitmap; w: number; h: number; data: ImageData } | null>(null)
-  const times = useRef<{ rust: number[]; js: number[]; last: number }>({ rust: [], js: [], last: 0 })
+  const lastStill = useRef<Source>('portrait')
+  const opening = useRef(0)
+  const fps = useRef<{ rust: number[]; js: number[]; last: number }>({ rust: [], js: [], last: 0 })
 
   const phone = useIsPhone()
-  const phoneRef = useRef(phone)
   const wasm = worker?.wasm
-  const effectiveEngine: Engine = wasm === false ? 'js' : engine
   const camera = source === 'camera'
-  const bitmap = camera ? undefined : bitmaps[source]
-  const grid = filter === 'custom' && custom ? custom : gridFor(filter, amounts[filter])
-  const call = useMemo(
-    () => (filter === 'custom' ? filterCall('custom', 0, kernelOf(grid)) : filterCall(filter, amounts[filter])),
-    [filter, amounts, grid]
-  )
+  const effectiveEngine: Job['engine'] = wasm === false ? 'js' : engine
+  const picture = camera ? undefined : pictures[source]
+  const amount = AMOUNTS[filter]
+  const filterLabel = FILTERS.find(f => f.id === filter)!.label
+  const call = useMemo(() => filterCall(filter, amounts[filter], kernelOf(custom)), [filter, amounts, custom])
 
-  // The stage and lens share the same bitmaps. Dragging never reruns a filter.
+  // Read by callbacks that outlive a render
+  const latest = useRef({ pictures, camera, phone, chromeHidden, call, engine: effectiveEngine, edge })
+  useEffect(() => {
+    latest.current = { pictures, camera, phone, chromeHidden, call, engine: effectiveEngine, edge }
+  })
+
+  // The stage and the lens share the same two bitmaps. Dragging never reruns a filter.
   const draw = (frame: { width: number; height: number; cssWidth: number; cssHeight: number; ratio: number }) => {
     const ctx = canvasRef.current?.getContext('2d')
     const d = display.current
     if (!ctx) return
     ctx.clearRect(0, 0, frame.width, frame.height)
     if (!d) return
-    const r = fit(layoutBox(frame.cssWidth, frame.cssHeight, phoneRef.current), d.orig.width, d.orig.height)
-    const [x, y, w, h] = [r.x, r.y, r.w, r.h].map(v => v * frame.ratio)
-    ctx.imageSmoothingQuality = 'high'
-    drawSplit(ctx, d, x, y, w, h, Math.round(x + seam.current.x * w))
+    const r = place(frame.cssWidth, frame.cssHeight, d.original.width, d.original.height, phone, chromeHidden)
+    const [x, y, w, h] = [r.x, r.y, r.w, r.h].map(v => Math.round(v * frame.ratio))
+    drawSplit(ctx, d, x, y, w, h, Math.round((r.x + seam.current.x * r.w) * frame.ratio))
 
     const detail = lens.current?.getContext('2d')
     const size = lensSize(r)
-    if (detail && size) {
-      const side = detail.canvas.width
-      const scale = (3 * side) / size
-      const left = side / 2 - seam.current.x * r.w * scale
-      const top = side / 2 - seam.current.y * r.h * scale
-      detail.clearRect(0, 0, side, side)
-      drawSplit(detail, d, left, top, r.w * scale, r.h * scale, side / 2)
-    }
-    stage.ready()
+    if (!detail || !size) return
+    const side = detail.canvas.width
+    const scale = (3 * side) / size
+    detail.clearRect(0, 0, side, side)
+    drawSplit(detail, d, side / 2 - seam.current.x * r.w * scale, side / 2 - seam.current.y * r.h * scale, r.w * scale, r.h * scale, side / 2)
   }
 
   const stage = useStage({ loop: false, touchAction: 'pan-y', onFrame: draw, onResize: size => draw(size) })
   const { redraw, ready } = stage
-  useEffect(() => {
-    phoneRef.current = phone
-    redraw()
-  }, [phone, redraw])
+  useEffect(() => redraw(), [phone, chromeHidden, redraw])
 
-  const rect = useMemo(() => {
-    const dims = bitmap ?? cameraSize
-    return fit(layoutBox(stage.size.cssWidth, stage.size.cssHeight, phone), dims ? ('width' in dims ? dims.width : dims.w) : 0, dims ? ('height' in dims ? dims.height : dims.h) : 0)
-  }, [bitmap, cameraSize, phone, stage.size.cssWidth, stage.size.cssHeight])
-
-  const choose = useCallback((next: Source) => {
-    if (next !== 'camera') previous.current = next
-    setSource(next)
-    setNote(null)
-  }, [])
-
-  const loadBlob = useCallback(
-    async (blob: Blob) => {
-      try {
-        const decoded = await decode(blob)
-        setBitmaps(all => ({ ...all, upload: decoded }))
-        setLoadFailed(false)
-        choose('upload')
-      } catch {
-        setNote(`That file could not be read as an image. ${EMPTY}`)
-      }
-    },
-    [choose]
+  const rect = useMemo(
+    () => place(stage.size.cssWidth, stage.size.cssHeight, shown?.w ?? 0, shown?.h ?? 0, phone, chromeHidden),
+    [stage.size.cssWidth, stage.size.cssHeight, shown, phone, chromeHidden]
   )
 
-  // The worker lives as long as the page
+  const show = useCallback(
+    (original: ImageBitmap, next: ImageBitmap | null) => {
+      const old = display.current
+      display.current = { original, filtered: next }
+      old?.filtered?.close()
+      // Camera frames and replaced uploads are finished with once they leave the screen
+      if (old && old.original !== original && !Object.values(latest.current.pictures).includes(old.original)) old.original.close()
+      setShown(size => (size?.w === original.width && size.h === original.height ? size : { w: original.width, h: original.height }))
+      if (next) setFiltered(true)
+      redraw()
+      ready()
+    },
+    [redraw, ready]
+  )
+
+  const fail = useCallback((text: string) => setMessage({ text, failed: true }), [])
   useEffect(() => {
-    const created = new ImageClient(setWorker)
+    if (!message?.failed) return
+    const timer = setTimeout(() => setMessage(null), MESSAGE_MS)
+    return () => clearTimeout(timer)
+  }, [message])
+
+  const choose = useCallback((next: Source) => {
+    if (next !== 'camera') lastStill.current = next
+    setSource(next)
+    // Frame rates replace the still's times only once frames arrive
+    if (next === 'camera') setTimes(null)
+    setMessage(next === 'camera' ? { text: 'Waiting for the camera.', failed: false } : null)
+  }, [])
+
+  const open = useCallback(
+    async (file: File | undefined) => {
+      if (!file) return
+      const mine = ++opening.current
+      setMessage({ text: `Opening ${file.name}.`, failed: false })
+      try {
+        const upload = await decode(file)
+        if (mine !== opening.current) return upload.close()
+        setPictures(all => ({ ...all, upload }))
+        choose('upload')
+      } catch {
+        if (mine === opening.current) fail(`${file.name} could not be read as a picture. Try a JPEG, PNG or WebP.`)
+      }
+    },
+    [choose, fail]
+  )
+
+  // The workers live as long as the page
+  useEffect(() => {
+    const onTimes = (next: Times) => {
+      if (!latest.current.camera) return setTimes(next)
+      // Camera: the mean of the last frames, shown twice a second
+      const log = fps.current
+      for (const [key, ms] of [['rust', next.rustMs], ['js', next.jsMs]] as const) {
+        if (ms !== null) log[key] = [...log[key], ms].slice(-CAMERA_WINDOW)
+      }
+      if (performance.now() - log.last < 500) return
+      log.last = performance.now()
+      setTimes({ ...next, rustMs: next.rustMs && mean(log.rust), jsMs: next.jsMs && mean(log.js) })
+    }
+    const created = new ImageClient({
+      onStatus: setWorker,
+      onPicture: (job, bitmap) => show(job.original, bitmap),
+      onTimes,
+      // A missing WebAssembly module is reported by onStatus, and JavaScript takes over
+      onError: text => text !== 'WebAssembly is unavailable' && fail(`The filter failed: ${text}. Choose another filter or picture.`)
+    })
     client.current = created
     return () => {
       created.dispose()
       client.current = null
     }
-  }, [])
+  }, [show, fail])
 
-  // Samples decode once, on first use
+  // Samples are made once, on first use
   useEffect(() => {
-    if (source !== 'portrait' && source !== 'chart') return
-    if (bitmaps[source]) return
+    if ((source !== 'portrait' && source !== 'chart') || pictures[source]) return
     let cancelled = false
-    const load = (source === 'portrait' ? fetch('/profile.png').then(res => res.blob()).then(decode) : testChart())
+    if (!display.current) setBoot('Opening the portrait')
+    const load = source === 'portrait' ? fetch('/profile.png').then(res => res.blob()).then(decode) : testChart()
     load.then(
       loaded => {
-        if (!cancelled) setBitmaps(all => ({ ...all, [source]: loaded }))
+        if (!cancelled) setPictures(all => ({ ...all, [source]: loaded }))
       },
       () => {
-        if (!cancelled) {
-          setLoadFailed(true)
-          ready()
-        }
+        if (cancelled) return
+        fail('The portrait could not be loaded. Open a photo, or choose the test chart.')
+        ready()
       }
     )
     return () => {
       cancelled = true
     }
-  }, [source, bitmaps, ready])
+  }, [source, pictures, ready, setBoot, fail])
 
-  const show = useCallback(
-    (orig: ImageBitmap, ownsOrig: boolean, filt: ImageBitmap | null) => {
-      const old = display.current
-      display.current = { orig, ownsOrig, filt }
-      if (old) {
-        if (old.ownsOrig && old.orig !== orig) old.orig.close()
-        old.filt?.close()
-      }
-      redraw()
-    },
-    [redraw]
-  )
-
-  const finish = useCallback(
-    async (result: RunResult | Error, orig: ImageBitmap, ownsOrig: boolean, preview: boolean) => {
-      if (result instanceof Error) {
-        setNote(`The filter failed: ${result.message}. Choose another filter or source.`)
-        return
-      }
-      const mine = ++shown.current
-      const filt = await createImageBitmap(result.pixels)
-      if (mine !== shown.current) {
-        filt.close()
-        if (ownsOrig) orig.close()
-        return
-      }
-      show(orig, ownsOrig, filt)
-      setSeamActive(true)
-      const log = times.current
-      const next: Stats = { w: result.pixels.width, h: result.pixels.height, rustMs: result.rustMs, jsMs: result.jsMs, maxError: result.maxError, preview }
-      if (!camera) {
-        setStats(next)
-        return
-      }
-      // Camera: the mean of the last frames, shown twice a second
-      for (const [key, ms] of [['rust', result.rustMs], ['js', result.jsMs]] as const) {
-        if (ms !== null) log[key] = [...log[key], ms].slice(-CAMERA_WINDOW)
-      }
-      if (performance.now() - log.last > 500) {
-        log.last = performance.now()
-        setStats({ ...next, rustMs: log.rust.length ? mean(log.rust) : null, jsMs: log.js.length ? mean(log.js) : null })
-      }
-    },
-    [camera, show]
-  )
-
-  // Still images: show the original at once, then run the filter on a worker
+  // Still pictures: keep the last one on screen until this one is filtered, unless that takes a while
   useEffect(() => {
-    const worker = client.current
-    if (!bitmap || !worker) return
-    if (display.current?.orig !== bitmap) show(bitmap, false, null)
-    const preview = dragging.current
-    const [fw, fh] = edgeSize(bitmap.width, bitmap.height, size === 0 ? MAX_EDGE : size)
-    const [w, h] = preview ? edgeSize(fw, fh, PREVIEW_EDGE) : [fw, fh]
-    const cached = pixels.current
-    if (!cached || cached.bitmap !== bitmap || cached.w !== w || cached.h !== h) {
-      pixels.current = { bitmap, w, h, data: readPixels(bitmap, w, h) }
-    }
-    worker.request({ call, engine: effectiveEngine, w, h, pixels: pixels.current!.data.data.slice() }, result => void finish(result, bitmap, false, preview))
-  }, [bitmap, call, effectiveEngine, size, tick, finish, show])
+    if (!picture) return
+    client.current?.run(call, effectiveEngine, picture, edge || MAX_EDGE, dragging.current)
+    if (display.current?.original === picture) return
+    const patience = setTimeout(
+      () => {
+        if (display.current?.original !== picture) show(picture, null)
+      },
+      display.current ? PATIENCE_MS : 0
+    )
+    return () => clearTimeout(patience)
+  }, [picture, call, effectiveEngine, edge, released, show])
 
   // Camera: each video frame goes through the selected engine
-  const live = useRef({ call, engine: effectiveEngine, size })
-  useEffect(() => {
-    live.current = { call, engine: effectiveEngine, size }
-  })
   useEffect(() => {
     if (!camera) return
     let stopped = false
@@ -337,23 +279,17 @@ export function ImageFilters() {
     const video = document.createElement('video')
     video.muted = true
     video.playsInline = true
-    times.current = { rust: [], js: [], last: 0 }
+    fps.current = { rust: [], js: [], last: 0 }
 
     const frame = async () => {
-      const worker = client.current
-      if (stopped || working || !worker || worker.busy || !video.videoWidth) return
+      if (stopped || working || !client.current || client.current.busy || !video.videoWidth) return
       working = true
-      const { call: c, engine: e, size: s } = live.current
-      const [w, h] = edgeSize(video.videoWidth, video.videoHeight, s === 0 ? MAX_EDGE : s)
-      const data = readPixels(video, w, h)
-      const orig = await createImageBitmap(data)
-      setCameraSize({ w, h })
+      const original = await createImageBitmap(video)
       working = false
-      if (stopped) return orig.close()
-      worker.request({ call: c, engine: e, w, h, pixels: data.data }, result => {
-        if (stopped) orig.close()
-        else void finish(result, orig, true, false)
-      })
+      if (stopped || !client.current) return original.close()
+      const now = latest.current
+      client.current.run(now.call, now.engine, original, now.edge || MAX_EDGE)
+      setMessage(current => (current?.failed === false ? null : current))
     }
     const next = () => {
       if (stopped) return
@@ -371,11 +307,12 @@ export function ImageFilters() {
         await video.play()
         next()
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (stopped) return
         stream?.getTracks().forEach(track => track.stop())
-        setNote('Camera permission was denied, so the previous source is back. Allow the camera in your browser to try again.')
-        setSource(previous.current)
+        const denied = error instanceof DOMException && error.name === 'NotAllowedError'
+        fail(denied ? 'The camera is blocked. Allow it for this site in your browser, then choose Camera again.' : 'No camera could be started. Open a photo instead.')
+        setSource(lastStill.current)
       })
 
     return () => {
@@ -383,172 +320,167 @@ export function ImageFilters() {
       stream?.getTracks().forEach(track => track.stop())
       video.srcObject = null
     }
-  }, [camera, finish])
+  }, [camera, fail])
 
   // Drop and paste anywhere on the page
   useEffect(() => {
-    const first = (files: FileList | null | undefined) => Array.from(files ?? []).find(file => file.type.startsWith('image/'))
+    const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes('Files') ?? false
     const onOver = (event: DragEvent) => {
-      if (event.dataTransfer?.types.includes('Files')) event.preventDefault()
+      if (!hasFiles(event)) return
+      event.preventDefault()
+      setDropping(true)
+    }
+    const onLeave = (event: DragEvent) => {
+      if (!event.relatedTarget) setDropping(false)
     }
     const onDrop = (event: DragEvent) => {
-      const file = first(event.dataTransfer?.files)
-      if (!file) return
+      setDropping(false)
+      if (!hasFiles(event)) return
       event.preventDefault()
-      void loadBlob(file)
+      void open(event.dataTransfer?.files[0])
     }
-    const onPaste = (event: ClipboardEvent) => {
-      const file = first(event.clipboardData?.files)
-      if (file) void loadBlob(file)
-    }
+    const onPaste = (event: ClipboardEvent) => void open(Array.from(event.clipboardData?.files ?? []).find(file => file.type.startsWith('image/')))
     document.addEventListener('dragover', onOver)
+    document.addEventListener('dragleave', onLeave)
     document.addEventListener('drop', onDrop)
     document.addEventListener('paste', onPaste)
     return () => {
       document.removeEventListener('dragover', onOver)
+      document.removeEventListener('dragleave', onLeave)
       document.removeEventListener('drop', onDrop)
       document.removeEventListener('paste', onPaste)
     }
-  }, [loadBlob])
+  }, [open])
 
-  const setAmount = (value: number) => {
-    dragging.current = true
-    setAmounts(all => ({ ...all, [filter]: value }))
-  }
-  const commitAmount = () => {
-    dragging.current = false
-    setTick(count => count + 1)
-  }
-
-  const edit = (next: KernelState) => {
-    dragging.current = false
-    setCustom(next)
-    setFilter('custom')
-  }
-
-  const pickFilter = (id: FilterId) => {
-    dragging.current = false
-    if (id === 'custom' && !custom) setCustom(grid)
-    setFilter(id)
-  }
-
-  const pickSource = (next: Source) => {
-    if (next === 'upload' && !bitmaps.upload) fileRef.current?.click()
-    else choose(next)
-  }
-
+  const pickFile = () => fileRef.current?.click()
   const onFile = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     event.target.value = ''
-    if (file) void loadBlob(file)
+    void open(file)
   }
 
   const save = () => {
-    const filt = display.current?.filt
-    if (!filt) return
+    const bitmap = display.current?.filtered
+    if (!bitmap) return
     const out = document.createElement('canvas')
-    out.width = filt.width
-    out.height = filt.height
-    out.getContext('2d')!.drawImage(filt, 0, 0)
+    out.width = bitmap.width
+    out.height = bitmap.height
+    out.getContext('2d')!.drawImage(bitmap, 0, 0)
     out.toBlob(blob => {
       if (!blob) return
       const link = document.createElement('a')
       link.href = URL.createObjectURL(blob)
-      link.download = 'image-filtered.png'
+      link.download = `${source}-${filter}.png`
       link.click()
-      URL.revokeObjectURL(link.href)
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000)
     }, 'image/png')
   }
 
-  const amount = AMOUNTS[filter]
+  const reset = () => {
+    choose('portrait')
+    setEngine('both')
+    setFilter('blur')
+    setAmounts(DEFAULT_AMOUNTS)
+    setCustom(OUTLINE)
+    setEdge(DEFAULT_EDGE)
+    setHome(count => count + 1)
+  }
+  const nextFilter = () => setFilter(current => FILTERS[(FILTERS.findIndex(f => f.id === current) + 1) % FILTERS.length].id)
+
+  useShortcut('f', 'Next filter', nextFilter)
+  useShortcut('o', 'Open a photo', pickFile)
+  useShortcut('s', 'Save the filtered picture', save)
+  useShortcut('r', 'Reset', reset)
+
   const showRust = effectiveEngine !== 'js' || wasm === false
   const showJs = effectiveEngine !== 'rust'
-  const time = (ms: number | null) => (ms === null ? '...' : camera ? `${(1000 / ms).toFixed(0)} fps` : `${ms.toFixed(1)} ms`)
-  const both = stats && stats.rustMs !== null && stats.jsMs !== null
-  const agrees = both && (stats.maxError ?? 0) <= 1
-  const verdictText = both && agrees ? verdict([{ label: 'Rust', median: stats.rustMs! }, { label: 'JavaScript', median: stats.jsMs! }])?.text : null
-
-  const rows: LedgerRow[] = [
-    {
-      key: 'Image',
-      value: stats
-        ? `${stats.w} x ${stats.h}${bitmap && (bitmap.width !== stats.w || bitmap.height !== stats.h) ? ` of ${bitmap.width} x ${bitmap.height}` : ''}${stats.preview ? ', preview' : ''}`
-        : '...'
-    }
-  ]
-  if (showRust) rows.push({ key: 'Rust', value: wasm === false ? 'unavailable' : time(stats?.rustMs ?? null), signal: wasm === false ? undefined : 'compiled' })
-  if (showJs) rows.push({ key: 'JavaScript', value: time(stats?.jsMs ?? null), signal: 'interpreted' })
-  if (!camera && showRust && showJs && wasm && both) {
-    rows.push(agrees ? { key: 'Verdict', value: verdictText ?? '...' } : { key: 'Verdict', value: 'Outputs differ', signal: 'change' })
+  const time = (ms: number | null | undefined) => (ms == null ? '...' : camera ? `${(1000 / Math.max(ms, 0.1)).toFixed(0)} fps` : formatMs(ms))
+  const rows: LedgerRow[] = [{ key: 'Image', value: times ? `${times.job.w} x ${times.job.h}${times.job.preview ? ' preview' : ''}` : '...' }]
+  if (showRust) {
+    rows.push(wasm === false ? { key: 'Rust', value: 'unavailable' } : { key: 'Rust', value: time(times?.rustMs), signal: 'compiled' })
+  }
+  if (showJs) rows.push({ key: 'JavaScript', value: time(times?.jsMs), signal: 'interpreted' })
+  if (!camera && effectiveEngine === 'both') {
+    const compared = times?.rustMs != null && times.jsMs != null ? times : null
+    const result = compared && verdict([{ label: 'Rust', median: compared.rustMs! }, { label: 'JavaScript', median: compared.jsMs! }])
+    const quick = compared && Math.min(compared.rustMs!, compared.jsMs!) < 0.2
+    rows.push(
+      compared && !compared.same
+        ? { key: 'Verdict', value: 'Outputs differ', signal: 'change' }
+        : { key: 'Verdict', value: !compared ? '...' : quick || !result ? 'Too quick to compare' : result.ratio < 1.05 ? 'About the same' : result.text }
+    )
   }
 
-  const filterTab = (
-    <>
-      <Segmented
-        label="Engine"
-        value={effectiveEngine}
-        onChange={setEngine}
-        options={[
-          { value: 'rust', label: 'Rust', disabled: wasm === false },
-          { value: 'js', label: 'JavaScript' },
-          { value: 'both', label: 'Both', disabled: wasm === false }
-        ]}
-      />
-      {wasm === false && <p className="image-note">WebAssembly could not be loaded, so every filter runs in JavaScript.</p>}
-      {amount && (
-        <Slider
-          key={filter}
-          label={amount.label}
-          value={amounts[filter]}
-          min={amount.min}
-          max={amount.max}
-          step={amount.step}
-          defaultValue={amount.def}
-          format={value => `${value.toFixed(amount.step < 1 ? (amount.step < 0.1 ? 2 : 1) : 0)}${amount.unit ?? ''}`}
-          onChange={setAmount}
-          onCommit={commitAmount}
-        />
-      )}
+  const longEdge = Math.max(shown?.w ?? 0, shown?.h ?? 0)
+  const sizes = [512, 1024, 2048].filter(size => size < longEdge).map(size => ({ value: size, label: `${size} px` }))
+
+  const amountControl = amount && (
+    <Slider
+      key={filter}
+      label={amount.label}
+      value={amounts[filter]}
+      min={amount.min}
+      max={amount.max}
+      step={amount.step}
+      defaultValue={amount.def}
+      format={value => `${value.toFixed(amount.step === 1 ? 0 : amount.step < 0.1 ? 2 : 1)}${amount.unit ?? ''}`}
+      onChange={value => {
+        dragging.current = true
+        setAmounts(all => ({ ...all, [filter]: value }))
+      }}
+      onCommit={() => {
+        dragging.current = false
+        setReleased(count => count + 1)
+      }}
+    />
+  )
+  const numbers =
+    call.primitive === 'gaussianBlur' ? (
+      <BlurWeights sigma={call.sigma} />
+    ) : call.primitive === 'colorMatrix' ? (
+      <ColourMatrix m={call.m} />
+    ) : (
       <KernelGrid
-        state={grid}
-        onChange={edit}
-        caption={CAPTION[filter] ?? COLOUR_CAPTION}
+        state={filter === 'custom' ? custom : call.primitive === 'convolve' ? kernelState(call.kernel) : SOBEL}
+        caption={CAPTIONS[filter] ?? ''}
+        onChange={next => {
+          setCustom(next)
+          setFilter('custom')
+        }}
       />
-    </>
+    )
+  const engineControl = (
+    <Segmented
+      label="Engine"
+      value={effectiveEngine}
+      onChange={setEngine}
+      options={[
+        { value: 'rust', label: 'Rust', disabled: wasm === false },
+        { value: 'js', label: 'JavaScript' },
+        { value: 'both', label: 'Both', disabled: wasm === false }
+      ]}
+    />
   )
-
-  const imageTab = (
+  const pictureControls = (
     <>
-      <Select label="Source" value={source} onChange={pickSource} options={SAMPLE_OPTIONS} />
-      <Actions>
-        <Button onClick={() => fileRef.current?.click()}>Choose a file</Button>
-      </Actions>
-      {note && (
-        <p className="image-note" role="status" data-signal="change">
-          {note}
-        </p>
-      )}
-      {camera && <p className="image-note">Frames per second is 1000 divided by the mean filter time over the last 30 frames. Drawing and decoding are left out.</p>}
-      <Segmented
-        label="Size"
-        value={size}
-        onChange={setSize}
-        options={[
-          { value: 512, label: '512' },
-          { value: 1024, label: '1024' },
-          { value: 2048, label: '2048' },
-          { value: 0, label: 'Original' }
-        ]}
+      <Select
+        label="Picture"
+        value={source}
+        onChange={choose}
+        options={(Object.keys(SOURCES) as Source[]).filter(id => id !== 'upload' || pictures.upload).map(id => ({ value: id, label: SOURCES[id].label }))}
       />
-      <Actions>
-        <Button onClick={save} disabled={!stats}>
-          Save image
+      {sizes.length > 0 && (
+        <Select label="Size" value={edge >= longEdge ? ORIGINAL : edge} onChange={setEdge} options={[...sizes, { value: ORIGINAL, label: 'Original' }]} />
+      )}
+      <div className="image-open">
+        <Button variant="primary" onClick={pickFile}>
+          Open a photo
         </Button>
-      </Actions>
+        <span>or drop one here</span>
+      </div>
     </>
   )
-
-  const sweepFilter = FILTERS.find(f => f.id === filter)!.label
+  const unavailable = wasm === false && <p className="image-caption">WebAssembly could not be loaded, so every filter runs in JavaScript.</p>
 
   return (
     <>
@@ -559,70 +491,94 @@ export function ImageFilters() {
             stage.ref(node)
           }}
           className="demo-canvas"
-          aria-label={`${ALT[source]}. The original is left of the seam and the filtered image is right of it.`}
+          role="img"
+          aria-label={`${SOURCES[source].alt}. The original is left of the seam, and ${filterLabel.toLowerCase()} is right of it.`}
         />
-        {loadFailed && !bitmap && <p className="image-empty">{EMPTY}</p>}
-        <Seam lens={lens} rect={rect} active={seamActive} reducedMotion={reducedMotion} onChange={(x, y) => {
-          seam.current = { x, y }
-          redraw()
-        }} />
-        <div className="image-strip demo-chrome" role="group" aria-label="Filter">
-          {FILTERS.map(f => (
-            <button key={f.id} type="button" aria-pressed={f.id === filter} onClick={() => pickFilter(f.id)}>
-              {f.label}
-            </button>
-          ))}
-        </div>
-        <Rail
-          label="Image controls"
-          tabs={[
-            { id: 'filter', label: 'Filter', content: filterTab },
-            { id: 'image', label: 'Image', content: imageTab }
-          ]}
+        <Seam
+          rect={rect}
+          lens={lens}
+          active={filtered}
+          filter={filterLabel}
+          home={home}
+          reducedMotion={reducedMotion}
+          onChange={(x, y) => {
+            seam.current = { x, y }
+            redraw()
+          }}
         />
+        <FilterStrip value={filter} onChange={setFilter} />
+        {/* At rest a phone shows the first control only, so the one that shapes the filter leads there */}
+        <Rail>
+          {phone ? null : pictureControls}
+          {phone ? null : engineControl}
+          {amountControl}
+          {phone ? engineControl : null}
+          {unavailable}
+          {numbers}
+          {phone ? pictureControls : null}
+          <Actions>
+            <Button onClick={save} disabled={!filtered}>
+              Save picture
+            </Button>
+            <Button onClick={reset}>Reset</Button>
+          </Actions>
+        </Rail>
         <Ledger rows={rows} />
-        <input ref={fileRef} type="file" accept="image/*" className="demo-visually-hidden" tabIndex={-1} aria-label="Choose an image file" onChange={onFile} />
+        {message && (
+          <p className="image-message" role={message.failed ? 'alert' : 'status'} data-failed={message.failed}>
+            {message.text}
+          </p>
+        )}
+        {dropping && <p className="image-drop">Drop a photo to filter it</p>}
+        <input ref={fileRef} type="file" accept="image/*" className="demo-visually-hidden" tabIndex={-1} aria-label="Open a photo" onChange={onFile} />
       </Stage>
       <Notes slug="image">
         <NotesSection title="What you are looking at">
           <p>
-            Drag across the photograph to compare the original on the left with the filter on the right.
-            Drag up or down to inspect the detail under the diamond at 3×.
-            The filter runs twice, once in Rust compiled to
-            WebAssembly and once in JavaScript, on identical pixels. The default image is the graphic portrait from the home page: black and cream
-            swirls shaped into a bearded face.
+            One picture, before and after. Left of the seam is the original and right of it is the filter. Drag anywhere across the picture to move
+            the seam, and while you hold it a lens shows what lies under the diamond at three times the size. The default picture is the portrait from
+            the home page; the rail opens a photo of yours instead, and you can also drop or paste one. Nothing leaves your browser.
           </p>
           <p>
-            The times in the ledger are a single run, the last one. If the two outputs differ by more than 1 in any channel the ledger says so and
-            shows no speedup. Image sizes are read from the decoded image: uploads are decoded with the long edge capped at 4096 px, then drawn at the
-            Size you choose before the filter runs.
+            The filter runs twice on the same pixels, once in Rust compiled to WebAssembly and once in JavaScript. The ledger gives the time of the
+            last run on each side. If the two pictures are not identical it says so and gives no verdict.
+          </p>
+          <p>
+            From the keyboard, Tab reaches the seam: left and right move it, up and down move the lens, and Shift goes further. In the kernel, up and
+            down change the number you are on.
           </p>
         </NotesSection>
         <NotesSection title="How it works">
           <p>
-            A convolution replaces each pixel with the weighted sum of the pixels around it. The weights are the kernel grid in the rail: sharpen puts
-            a large positive weight in the middle and negative ones around it, so a pixel that differs from its neighbours is pushed further away. The
-            sum is divided by the divisor, and Normalise sets the divisor so that a flat area keeps its brightness.
+            Sharpen, emboss and the custom kernel are convolutions: each pixel becomes the weighted sum of the pixels around it, and the kernel in the
+            rail is those weights. The sum is divided by the divisor, and Normalise sets that to the sum of the weights, so flat areas keep their
+            brightness. Edges runs one kernel across and down and keeps the length of the two together. The colour filters never look at a neighbour:
+            they are the matrix in the rail, applied to one pixel at a time.
           </p>
           <p>
-            Greyscale, sepia, invert, brightness and contrast are one 4x5 colour matrix applied to each pixel. Edges runs the Sobel kernel and its
-            transpose and keeps the magnitude. Blur is a Gaussian applied along rows and then along columns. At the edges of the image both engines
-            repeat the nearest pixel, round with floor(x + 0.5) and never change alpha.
+            Blur is a Gaussian with a standard deviation of half the radius, cut off at three deviations. It runs along the rows and then down the
+            columns, which needs 38 weights a pixel at the default radius where a square kernel would need 361. Both passes work through a few rows at a
+            time, so the pixels they need are still in the cache.
           </p>
           <p>
-            The Rust time includes copying the pixels into WebAssembly memory and back out, because that copy is part of what calling Rust from
-            JavaScript costs.
-            {worker?.rawBytes ? ` The WebAssembly module this page loaded is ${formatBytes(worker.rawBytes)}, and it holds every Rust function on this site, not only these four.` : ''}
+            Both engines follow the same steps with the same arithmetic, repeat the nearest pixel at the edges and never change transparency. They
+            differ in what the language offers: Rust handles four pixels per instruction with SIMD, which JavaScript does not have. Against that, Rust’s
+            time includes copying the pixels into WebAssembly memory and back, so a filter with little work per pixel gains little. Each engine has a
+            worker of its own, so neither waits for the other and the page stays free.
+            {worker?.rawBytes ? ` The WebAssembly module is ${(worker.rawBytes / 1024).toFixed(0)} KB and holds every Rust function on this site.` : ''}
           </p>
+          <p>
+            A transparent picture is laid on black or white first, whichever shows it better, and anything longer than {MAX_EDGE} px is scaled down to
+            that.
+          </p>
+          <h3>Size sweep</h3>
+          <p>
+            One run says little about a trend. This measures the current filter on square pictures from 256 to 4096 px, many times each, and plots the
+            medians. It takes up to a minute and reports whatever it finds.
+          </p>
+          <Sweep call={call} filterLabel={filterLabel} wasm={wasm !== false} />
         </NotesSection>
-        <NotesSection title="Size sweep">
-          <p>
-            The sweep runs the current filter on square images of 256, 512, 1024, 2048 and 4096 px with the shared benchmark harness, in a worker of
-            its own, and plots the median time against megapixels on log axes. It runs only when you ask, and it reports whatever it measures.
-          </p>
-          <Sweep call={call} filterLabel={sweepFilter} />
-        </NotesSection>
-        <NotesSource files={['wasm/src/image.rs', 'src/lib/image-filters.ts']} />
+        <NotesSource files={['wasm/src/image.rs', 'src/lib/image-filters.ts', 'src/lib/image.worker.ts']} />
       </Notes>
     </>
   )

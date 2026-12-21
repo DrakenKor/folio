@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/demo/controls'
+import { useIsPhone } from '@/components/demo/Rail'
 import type { FilterCall } from '@/lib/image-filters'
-import type { ImageReply, ImageRequest } from '@/lib/image.worker'
+import type { Engine, ImageReply, ImageRequest } from '@/lib/image.worker'
+import { createEngine } from './pipeline'
 
 interface Point {
   size: number
@@ -15,17 +17,18 @@ interface Point {
 interface SweepProps {
   call: FilterCall
   filterLabel: string
+  wasm: boolean
 }
 
-const W = 520
+const SIZES = [256, 512, 1024, 2048, 4096]
 const H = 280
-const PAD = { left: 56, right: 92, top: 28, bottom: 44 }
+const PAD = { left: 48, right: 88, top: 32, bottom: 44 }
 
 const megapixels = (size: number) => (size * size) / 1e6
 const formatMs = (ms: number) => (ms >= 100 ? ms.toFixed(0) : ms >= 10 ? ms.toFixed(1) : ms.toFixed(2))
 
-// Log axes with ticks at powers of ten
-function Chart({ points }: { points: Point[] }) {
+// Log axes with ticks at powers of ten. Drawn at its real width, so the type keeps its size.
+function Chart({ points, width: W }: { points: Point[]; width: number }) {
   const xs = points.map(p => megapixels(p.size))
   const ys = points.flatMap(p => [p.jsMs, p.rustMs ?? p.jsMs])
   const lo = (values: number[]) => Math.floor(Math.log10(Math.min(...values)))
@@ -52,9 +55,17 @@ function Chart({ points }: { points: Point[] }) {
   }
   const rustEnd = tail(rust, p => p.rustMs)
   const jsEnd = tail(js, p => p.jsMs)
+  // Lines that end close together still get a label each
+  if (rustEnd && jsEnd && Math.abs(rustEnd.y - jsEnd.y) < 16) {
+    const middle = (rustEnd.y + jsEnd.y) / 2
+    const up = rustEnd.y <= jsEnd.y ? rustEnd : jsEnd
+    const down = up === rustEnd ? jsEnd : rustEnd
+    up.y = middle - 8
+    down.y = middle + 8
+  }
 
   return (
-    <svg className="image-chart" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Time per call against megapixels, both on log axes, for Rust and JavaScript">
+    <svg className="image-chart" width={W} viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Time per call against megapixels, both on log axes, for Rust and JavaScript">
       {decades(x0, x1).map(v => (
         <g key={`x${v}`}>
           <line className="image-chart-grid" x1={px(v)} x2={px(v)} y1={PAD.top} y2={H - PAD.bottom} />
@@ -86,12 +97,12 @@ function Chart({ points }: { points: Point[] }) {
         <circle key={`j${p.size}`} className="image-chart-dot" data-signal="interpreted" cx={px(megapixels(p.size))} cy={py(p.jsMs)} r={3} />
       ))}
       {rustEnd && (
-        <text className="image-chart-label" data-signal="compiled" x={rustEnd.x} y={rustEnd.y + 12}>
+        <text className="image-chart-label" data-signal="compiled" x={rustEnd.x} y={rustEnd.y + 4}>
           Rust
         </text>
       )}
       {jsEnd && (
-        <text className="image-chart-label" data-signal="interpreted" x={jsEnd.x} y={jsEnd.y - 2}>
+        <text className="image-chart-label" data-signal="interpreted" x={jsEnd.x} y={jsEnd.y + 4}>
           JavaScript
         </text>
       )}
@@ -99,59 +110,77 @@ function Chart({ points }: { points: Point[] }) {
   )
 }
 
+// Asks one engine for its median at one size, through bench.ts
+const ask = (worker: Worker, call: FilterCall, size: number) =>
+  new Promise<Extract<ImageReply, { type: 'result' }>>((resolve, reject) => {
+    worker.onmessage = (event: MessageEvent<ImageReply>) => {
+      const reply = event.data
+      if (reply.type === 'result') resolve(reply)
+      else if (reply.type === 'error') reject(new Error(reply.message))
+      else if (!reply.wasm) reject(new Error('WebAssembly is unavailable'))
+    }
+    const message: ImageRequest = { type: 'measure', id: size, call, size }
+    worker.postMessage(message)
+  })
+
 /**
- * Runs the current filter at five sizes in a worker of its own through the
- * bench.ts harness, only when asked. Cancelling terminates that worker.
+ * Runs the current filter at five sizes, only when asked, in two workers of its
+ * own that take turns. Cancelling terminates them.
  */
-export function Sweep({ call, filterLabel }: SweepProps) {
+export function Sweep({ call, filterLabel, wasm }: SweepProps) {
+  const phone = useIsPhone()
   const [points, setPoints] = useState<Point[]>([])
   const [running, setRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [ran, setRan] = useState<string | null>(null)
-  const worker = useRef<Worker | null>(null)
+  const workers = useRef<Worker[]>([])
 
+  const end = () => {
+    workers.current.forEach(worker => worker.terminate())
+    workers.current = []
+  }
+  useEffect(() => end, [])
   const stop = () => {
-    worker.current?.terminate()
-    worker.current = null
+    end()
     setRunning(false)
   }
-  useEffect(() => () => worker.current?.terminate(), [])
 
-  const start = () => {
-    stop()
+  const start = async () => {
+    end()
     setPoints([])
     setError(null)
     setRan(filterLabel)
     setRunning(true)
-    const next = new Worker(new URL('../../../lib/image.worker.ts', import.meta.url), { type: 'module' })
-    worker.current = next
-    next.onmessage = (event: MessageEvent<ImageReply>) => {
-      const reply = event.data
-      if (reply.type === 'point') setPoints(all => [...all, reply])
-      else if (reply.type === 'done') stop()
-      else if (reply.type === 'error') {
-        setError(reply.message)
-        stop()
+    const engines: Engine[] = wasm ? ['rust', 'js'] : ['js']
+    const mine = engines.map(createEngine)
+    workers.current = mine
+    const js = mine[mine.length - 1]
+    try {
+      for (const size of SIZES) {
+        const rust = wasm ? await ask(mine[0], call, size) : null
+        const other = await ask(js, call, size)
+        setPoints(all => [...all, { size, rustMs: rust?.ms ?? null, jsMs: other.ms, valid: !rust || rust.digest === other.digest }])
       }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
     }
-    const message: ImageRequest = { type: 'sweep', id: 1, call }
-    next.postMessage(message)
+    stop()
   }
 
   return (
     <div className="image-sweep">
-      <Button onClick={running ? stop : start}>{running ? 'Cancel sweep' : `Run size sweep for ${filterLabel}`}</Button>
-      {running && (
+      <Button onClick={running ? stop : start}>{running ? 'Stop the sweep' : `Run the sweep for ${filterLabel}`}</Button>
+      {running && points.length < SIZES.length && (
         <p role="status">
-          {points.length} of 5 sizes done{points.length < 5 ? `, running ${[256, 512, 1024, 2048, 4096][points.length]} px` : ''}
+          Measuring {SIZES[points.length]} px, {points.length + 1} of {SIZES.length}.
         </p>
       )}
       {error && <p role="alert">The sweep failed: {error}. Run it again.</p>}
       {points.length > 0 && (
         <>
-          <Chart points={points} />
+          <Chart points={points} width={phone ? 340 : 520} />
           <table className="image-sweep-table">
-            <caption>{ran}, square images, median time per call</caption>
+            <caption>{ran}, square pictures, median time per call</caption>
             <thead>
               <tr>
                 <th scope="col">Size</th>
@@ -163,7 +192,9 @@ export function Sweep({ call, filterLabel }: SweepProps) {
               {points.map(p => (
                 <tr key={p.size}>
                   <td>{p.size} px</td>
-                  <td data-signal={p.valid ? 'compiled' : 'change'}>{p.rustMs === null ? 'unavailable' : `${formatMs(p.rustMs)} ms${p.valid ? '' : ', outputs differ'}`}</td>
+                  <td data-signal={p.rustMs === null ? undefined : p.valid ? 'compiled' : 'change'}>
+                    {p.rustMs === null ? 'unavailable' : `${formatMs(p.rustMs)} ms${p.valid ? '' : ', outputs differ'}`}
+                  </td>
                   <td data-signal="interpreted">{formatMs(p.jsMs)} ms</td>
                 </tr>
               ))}

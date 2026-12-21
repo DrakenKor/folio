@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest'
-import { ResumeDataLoader } from '../lib/resume-data-loader'
+import { experiencesOldestFirst } from '../lib/resume-data-loader'
 import { TimelinePositionCalculator, roleEnd, timelineStats } from '../lib/timeline-position-calculator'
 
-const roles = ResumeDataLoader.getInstance().getExperiencesOldestFirst()
+const roles = experiencesOldestFirst()
 const today = new Date('2026-10-01')
 const calculator = new TimelinePositionCalculator(roles[0].startDate, today)
 
@@ -31,13 +31,16 @@ describe('Career timeline data', () => {
     expect(stats.companies).toBe(new Set(roles.map(role => role.company)).size)
     expect(stats.companies).toBe(roles.length - 1)
     expect(stats.roles).toBe(6)
-    expect(stats.years).toBeCloseTo(9.75, 1)
+    expect(stats.years).toBe(9.7)
+    // A year counts once it is complete
+    expect(timelineStats(roles, new Date('2026-12-31')).years).toBe(9.9)
+    expect(timelineStats(roles, new Date('2027-01-01')).years).toBe(10)
   })
 
   it('clamps dates before the first role and after today to the ends', () => {
     const first = calculator.pointAtDate(roles[0].startDate)
     const last = calculator.pointAtDate(today)
-    expect(calculator.pointAtDate(new Date('2000-01-01')).equals(first)).toBe(true)
-    expect(calculator.pointAtDate(new Date('2040-01-01')).equals(last)).toBe(true)
+    expect(calculator.pointAtDate(new Date('2000-01-01'))).toEqual(first)
+    expect(calculator.pointAtDate(new Date('2040-01-01'))).toEqual(last)
   })
 })

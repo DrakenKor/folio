@@ -1,6 +1,14 @@
 'use client'
 
-import { PointerEvent as ReactPointerEvent, ReactNode, useEffect, useId, useRef, useState } from 'react'
+import {
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+  useEffect,
+  useId,
+  useRef,
+  useState
+} from 'react'
 
 export interface RailTab {
   id: string
@@ -87,19 +95,32 @@ export function Rail({ label = 'Controls', children, tabs }: RailProps) {
     setDragHeight(null)
   }
 
+  const openTab = (id: string) => {
+    setActiveTab(id)
+    if (phone && stop === 'rest') setStop('half')
+  }
+
+  const onTabKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+    if (!step || !tabs || !active) return
+    event.preventDefault()
+    const next = (tabs.indexOf(active) + step + tabs.length) % tabs.length
+    openTab(tabs[next].id)
+    event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus()
+  }
+
   const tablist = tabs && tabs.length > 1 && (
-    <div className="demo-rail-tabs" role="tablist" aria-label={label}>
+    <div className="demo-rail-tabs" role="tablist" aria-label={label} onKeyDown={onTabKey}>
       {tabs.map(tab => (
         <button
           key={tab.id}
           type="button"
           role="tab"
           aria-selected={tab.id === active?.id}
+          aria-controls={panelId}
+          tabIndex={tab.id === active?.id ? 0 : -1}
           className="demo-rail-tab"
-          onClick={() => {
-            setActiveTab(tab.id)
-            if (phone && stop === 'rest') setStop('half')
-          }}>
+          onClick={() => openTab(tab.id)}>
           {tab.label}
         </button>
       ))}
@@ -133,7 +154,7 @@ export function Rail({ label = 'Controls', children, tabs }: RailProps) {
           <span aria-hidden="true" />
         </button>
         {tablist}
-        <div className="demo-rail-body" id={panelId}>
+        <div className="demo-rail-body" id={panelId} role={tablist ? 'tabpanel' : undefined}>
           {body}
         </div>
       </aside>
@@ -152,7 +173,7 @@ export function Rail({ label = 'Controls', children, tabs }: RailProps) {
         <span className="demo-rail-toggle-state">{collapsed ? 'Show' : 'Hide'}</span>
       </button>
       {!collapsed && tablist}
-      <div className="demo-rail-body" id={panelId} hidden={collapsed}>
+      <div className="demo-rail-body" id={panelId} role={tablist ? 'tabpanel' : undefined} hidden={collapsed}>
         {body}
       </div>
     </aside>

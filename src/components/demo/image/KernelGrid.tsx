@@ -1,5 +1,6 @@
 'use client'
 
+import { KeyboardEvent } from 'react'
 import { Button, Segmented } from '@/components/demo/controls'
 
 export interface KernelState {
@@ -9,30 +10,26 @@ export interface KernelState {
   divisor: string
 }
 
-export const toNumber = (text: string) => {
-  const value = Number(text)
-  return text.trim() !== '' && Number.isFinite(value) ? value : 0
-}
+const isNumber = (text: string) => text.trim() !== '' && Number.isFinite(Number(text))
+const toNumber = (text: string) => (isNumber(text) ? Number(text) : 0)
+const tidy = (value: number) => String(Number(value.toFixed(4)))
 
 export const kernelOf = (state: KernelState) => ({
   kernel: state.cells.map(toNumber),
   ksize: state.size,
-  divisor: state.divisor.trim() === '' || !Number.isFinite(Number(state.divisor)) ? 1 : Number(state.divisor)
+  divisor: isNumber(state.divisor) ? Number(state.divisor) : 1
 })
 
 // A kernel of another size, centred, zero-padded or cropped
-export function resize(state: KernelState, size: 3 | 5): KernelState {
+function resize(state: KernelState, size: 3 | 5): KernelState {
   if (size === state.size) return state
-  const cells: string[] = []
-  const shift = (5 - 3) / 2
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const sy = size === 5 ? y - shift : y + shift
-      const sx = size === 5 ? x - shift : x + shift
-      const inside = sy >= 0 && sy < state.size && sx >= 0 && sx < state.size
-      cells.push(inside ? state.cells[sy * state.size + sx] : '0')
-    }
-  }
+  const shift = (size - state.size) / 2
+  const cells = Array.from({ length: size * size }, (_, i) => {
+    const x = (i % size) - shift
+    const y = Math.floor(i / size) - shift
+    const inside = x >= 0 && y >= 0 && x < state.size && y < state.size
+    return inside ? state.cells[y * state.size + x] : '0'
+  })
   return { ...state, size, cells }
 }
 
@@ -42,13 +39,23 @@ interface KernelGridProps {
   caption: string
 }
 
+/** The kernel a convolution runs. Every number can be typed, or stepped with the arrow keys. */
 export function KernelGrid({ state, onChange, caption }: KernelGridProps) {
   const sum = state.cells.reduce((total, cell) => total + toNumber(cell), 0)
+  // Up and down step by 1, with Shift by 0.1
+  const step = (text: string, apply: (text: string) => void) => (event: KeyboardEvent<HTMLInputElement>) => {
+    const way = event.key === 'ArrowUp' ? 1 : event.key === 'ArrowDown' ? -1 : 0
+    if (!way) return
+    event.preventDefault()
+    apply(tidy(toNumber(text) + way * (event.shiftKey ? 0.1 : 1)))
+  }
+  const setCell = (index: number) => (text: string) => onChange({ ...state, cells: state.cells.map((c, i) => (i === index ? text : c)) })
+  const setDivisor = (divisor: string) => onChange({ ...state, divisor })
+
   return (
-    <fieldset className="demo-field image-kernel">
-      <legend>Kernel</legend>
+    <div className="image-kernel">
       <Segmented
-        label="Grid size"
+        label="Kernel"
         value={state.size}
         options={[
           { value: 3, label: '3x3' },
@@ -63,9 +70,12 @@ export function KernelGrid({ state, onChange, caption }: KernelGridProps) {
             type="text"
             inputMode="decimal"
             value={cell}
+            data-zero={toNumber(cell) === 0}
             aria-label={`Kernel row ${Math.floor(i / state.size) + 1}, column ${(i % state.size) + 1}`}
-            aria-invalid={cell.trim() === '' || !Number.isFinite(Number(cell))}
-            onChange={event => onChange({ ...state, cells: state.cells.map((c, j) => (j === i ? event.target.value : c)) })}
+            aria-invalid={!isNumber(cell)}
+            onFocus={event => event.target.select()}
+            onKeyDown={step(cell, setCell(i))}
+            onChange={event => setCell(i)(event.target.value)}
           />
         ))}
       </div>
@@ -76,12 +86,15 @@ export function KernelGrid({ state, onChange, caption }: KernelGridProps) {
             type="text"
             inputMode="decimal"
             value={state.divisor}
-            onChange={event => onChange({ ...state, divisor: event.target.value })}
+            aria-invalid={!isNumber(state.divisor)}
+            onFocus={event => event.target.select()}
+            onKeyDown={step(state.divisor, setDivisor)}
+            onChange={event => setDivisor(event.target.value)}
           />
         </label>
-        <Button onClick={() => onChange({ ...state, divisor: String(sum === 0 ? 1 : sum) })}>Normalise</Button>
+        <Button onClick={() => setDivisor(tidy(sum) === '0' ? '1' : tidy(sum))}>Normalise</Button>
       </div>
-      <p className="image-kernel-caption">{caption}</p>
-    </fieldset>
+      <p className="image-caption">{caption}</p>
+    </div>
   )
 }

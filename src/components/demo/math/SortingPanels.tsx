@@ -1,15 +1,20 @@
 'use client'
 
 import { AlgorithmVisualizer } from '@/lib/math-visualization/AlgorithmVisualizer'
+import { useExhibit } from './ExhibitHost'
 
 const number = (value: number) => value.toLocaleString('en-GB')
 const ORDINALS = ['', '1st', '2nd', '3rd', '4th', '5th', '6th']
 
-// The name and live counts over each panel of bars. The bars are on the canvas.
+// The name and live counts over each panel of bars, and the labels of the
+// timeline. The bars and the ridges are on the canvas.
 export function SortingPanels({ exhibit }: { exhibit: AlgorithmVisualizer }) {
+  const panels = exhibit.getPanels()
+  const timeline = exhibit.getTimeline()
+  const single = exhibit.getParameter('mode') === 'single'
   return (
     <div className="math-panels">
-      {exhibit.getPanels().map(panel => (
+      {panels.map(panel => (
         <div
           key={panel.id}
           className="math-panel"
@@ -19,19 +24,34 @@ export function SortingPanels({ exhibit }: { exhibit: AlgorithmVisualizer }) {
           data-input={panel.inputFingerprint}
           style={{ left: panel.x, top: panel.y, width: panel.width, height: panel.height }}>
           <p>
-            <strong>{panel.name}</strong>
-            <span>{panel.place ? `Finished ${ORDINALS[panel.place]}` : panel.state}</span>
+            <button type="button" aria-label={single ? 'Back to the race' : `Show ${panel.name} alone`} onClick={() => exhibit.open(panel.id)}>
+              {panel.name}
+            </button>
+            <span>{panel.place && !single ? `Finished ${ORDINALS[panel.place]}` : panel.state}</span>
           </p>
-          <p>
-            <span>
-              <span className="demo-key">Comparisons</span> {number(panel.comparisons)}
-            </span>
-            <span>
-              <span className="demo-key">Writes</span> {number(panel.writes)}
-            </span>
-          </p>
+          {!panel.compact && (
+            <p>
+              <span>
+                <span className="demo-key">Comparisons</span> {number(panel.comparisons)}
+              </span>
+              <span>
+                <span className="demo-key">Writes</span> {number(panel.writes)}
+              </span>
+            </p>
+          )}
         </div>
       ))}
+      {timeline && (
+        <div className="math-timeline" style={{ left: timeline.x, top: timeline.y, width: timeline.width, height: timeline.height }}>
+          <p>Distance from sorted, step by step</p>
+          {timeline.rows.map(row => (
+            <div key={row.id} style={{ top: row.y }} data-lit={row.hovered || single ? 'true' : 'false'}>
+              <span>{row.name}</span>
+              <span>{number(row.total)} steps</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -48,6 +68,8 @@ export function SortingMute({ exhibit }: { exhibit: AlgorithmVisualizer }) {
 
 // The race as a table, filled as panels finish
 export function SortingResults({ exhibit }: { exhibit: AlgorithmVisualizer }) {
+  // Follows the race whichever exhibit is up
+  useExhibit(exhibit)
   const results = exhibit.getResults()
   if (!results.length) return <p>No algorithm has finished yet. Open the Sorting exhibit and start a race to fill this table.</p>
   return (

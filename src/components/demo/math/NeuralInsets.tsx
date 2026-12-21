@@ -1,60 +1,77 @@
 'use client'
 
-import { DIAGRAM, NeuralNetworkPlayground } from '@/lib/math-visualization/NeuralNetworkPlayground'
-
-const { width: WIDTH, height: HEIGHT } = DIAGRAM
+import { KeyboardEvent, PointerEvent, useCallback, useRef } from 'react'
+import { NeuralNetworkPlayground } from '@/lib/math-visualization/NeuralNetworkPlayground'
 
 /**
- * The network as nodes and lines. A line is as heavy as its weight is large.
+ * The network as nodes and lines, drawn by the exhibit on a canvas of its own.
  * Pointing at a neuron, or focusing it, puts that neuron's output on the stage.
+ * The neurons are one tab stop: arrow keys move between them.
  */
 export function NetworkDiagram({ exhibit }: { exhibit: NeuralNetworkPlayground }) {
-  const { layers, weights, probe } = exhibit.getDiagram()
+  const { layers, probe, parameters } = exhibit.getDiagram()
   const slot = exhibit.getInsetSlot()
-  const x = (layer: number) => 18 + (layer * (WIDTH - 36)) / (layers.length - 1)
-  const y = (layer: number, index: number) => HEIGHT / 2 + (index - (layers[layer] - 1) / 2) * Math.min(19, (HEIGHT - 24) / layers[layer])
+  const neurons = useRef<HTMLDivElement | null>(null)
+  const attach = useCallback((node: HTMLCanvasElement | null) => exhibit.attachDiagram(node), [exhibit])
+  const entry = probe ?? { layer: 1, index: 0 }
+
+  const onPointer = (event: PointerEvent<HTMLDivElement>) => {
+    const box = event.currentTarget.getBoundingClientRect()
+    const x = event.clientX - box.left
+    const y = event.clientY - box.top
+    let best: { layer: number; index: number } | null = null
+    let gap = 16
+    layers.forEach((count, layer) => {
+      for (let index = 0; index < count; index++) {
+        const node = exhibit.nodeAt(layer, index)
+        const away = Math.hypot(node.x - x, node.y - y)
+        if (away < gap) {
+          gap = away
+          best = { layer, index }
+        }
+      }
+    })
+    exhibit.setProbe(best)
+  }
+
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const across = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+    const along = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+    if (!across && !along) return
+    event.preventDefault()
+    const layer = Math.min(layers.length - 1, Math.max(0, entry.layer + across))
+    const index = Math.min(layers[layer] - 1, Math.max(0, entry.index + along))
+    neurons.current?.querySelector<HTMLElement>(`[data-neuron="${layer}-${index}"]`)?.focus()
+  }
 
   return (
-    <div className="math-diagram demo-chrome" style={{ left: slot.x, top: slot.y, width: slot.width, height: slot.height }}>
-      <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="group" aria-label="Network diagram. Focus a neuron to see its output on the stage.">
-        {weights.map((layer, l) =>
-          Array.from(layer, (weight, k) => {
-            const from = k % layers[l]
-            const to = Math.floor(k / layers[l])
+    <div
+      className="math-diagram demo-chrome"
+      style={{ left: slot.x, top: slot.y, width: slot.width, height: slot.height }}
+      onPointerMove={onPointer}
+      onPointerDown={onPointer}
+      onPointerLeave={() => exhibit.setProbe(null)}>
+      <canvas ref={attach} aria-hidden="true" />
+      <div ref={neurons} role="group" aria-label="Network diagram. Focus a neuron to see its output on the stage." onKeyDown={onKeyDown}>
+        {layers.map((count, layer) =>
+          Array.from({ length: count }, (_, index) => {
+            const node = exhibit.nodeAt(layer, index)
             return (
-              <line
-                key={`${l}-${k}`}
-                x1={x(l)}
-                y1={y(l, from)}
-                x2={x(l + 1)}
-                y2={y(l + 1, to)}
-                strokeWidth={Math.min(4, Math.max(0.3, Math.abs(weight) * 1.1))}
+              <button
+                key={`${layer}-${index}`}
+                type="button"
+                data-neuron={`${layer}-${index}`}
+                tabIndex={entry.layer === layer && entry.index === index ? 0 : -1}
+                aria-label={layer === 0 ? `Input ${index === 0 ? 'x' : 'y'}` : layer === layers.length - 1 ? 'Output' : `Layer ${layer}, neuron ${index + 1}`}
+                style={{ left: node.x, top: node.y }}
+                onFocus={() => exhibit.setProbe({ layer, index })}
+                onBlur={() => exhibit.setProbe(null)}
               />
             )
           })
         )}
-        {layers.map((count, l) =>
-          Array.from({ length: count }, (_, index) => {
-            const show = () => exhibit.setProbe({ layer: l, index })
-            const hide = () => exhibit.setProbe(null)
-            return (
-              <g
-                key={`${l}-${index}`}
-                role="button"
-                tabIndex={0}
-                aria-label={l === 0 ? `Input ${index === 0 ? 'x' : 'y'}` : `Layer ${l}, neuron ${index + 1}`}
-                data-lit={probe?.layer === l && probe.index === index ? 'true' : 'false'}
-                onPointerEnter={show}
-                onPointerLeave={hide}
-                onFocus={show}
-                onBlur={hide}>
-                <circle cx={x(l)} cy={y(l, index)} r={9} className="math-diagram-target" />
-                <circle cx={x(l)} cy={y(l, index)} r={5} />
-              </g>
-            )
-          })
-        )}
-      </svg>
+      </div>
+      <p>{parameters} weights and biases</p>
     </div>
   )
 }
@@ -66,7 +83,7 @@ export function LossChart({ exhibit }: { exhibit: NeuralNetworkPlayground }) {
     return (
       <div className="math-loss">
         <p>
-          <span className="demo-key">Loss</span> press Train to draw the curve
+          <span className="demo-key">Loss</span> the curve draws as the network trains
         </p>
       </div>
     )

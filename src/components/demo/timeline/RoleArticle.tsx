@@ -3,7 +3,7 @@ export interface TimelineRole {
   company: string
   position: string
   location: string
-  // The city alone, for the place rings
+  // The city alone, for the labels on the helix
   place: string
   start: Date
   end: Date
@@ -37,7 +37,6 @@ export function RoleArticle({ role, active, match, tech, onTech }: RoleArticlePr
   const headingId = `${role.id}-title`
   return (
     <article
-      id={role.id}
       className="timeline-role"
       aria-labelledby={headingId}
       data-active={active ? 'true' : 'false'}
@@ -45,7 +44,8 @@ export function RoleArticle({ role, active, match, tech, onTech }: RoleArticlePr
       <p className="timeline-dates">{datesOf(role)}</p>
       <h2 id={headingId}>{role.company}</h2>
       <p>
-        {role.position}, {role.location}
+        {role.position}
+        <span>{role.location}</span>
       </p>
       <p>{role.description}</p>
       <ul className="timeline-achievements">

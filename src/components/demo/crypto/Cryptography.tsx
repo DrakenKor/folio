@@ -1,397 +1,202 @@
 'use client'
 
-import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { ScrollLayout, useDemoShell } from '@/components/demo/DemoShell'
-import { Ledger, LedgerRow } from '@/components/demo/Ledger'
+import { ReactNode, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { ScrollLayout, useDemoShell, useShortcut } from '@/components/demo/DemoShell'
+import { Ledger } from '@/components/demo/Ledger'
 import { Notes, NotesSection, NotesSource } from '@/components/demo/Notes'
-import { Actions, Button, Segmented } from '@/components/demo/controls'
-import { bitDifference, shannonEntropy } from '@/lib/classic-ciphers'
-import { loadWasm, WasmExports } from '@/lib/wasm'
-import { AvalancheWall } from './AvalancheWall'
 import { Benchmark } from './Benchmark'
-import { ClassicCiphers, CipherState, FrequencyChart, initialCipher } from './ClassicCiphers'
-import { KeyTree, TreeNode } from './KeyTree'
-import { SealedMessage, SealedState, initialSealed } from './SealedMessage'
+import { CipherChapter, cipherRows, deriveCipher, initialCipher, patternOf } from './CipherChapter'
+import { CryptoVisual } from './CryptoVisual'
+import { HashChapter, algoLabel, flipOneBit, hasSubtle, hashRows, useHash } from './HashChapter'
+import { SealChapter, flipBit, initialSeal, sealRows, vaultOf } from './SealChapter'
 import './crypto.css'
 
-type Algo = 'sha256' | 'crc32' | 'fnv1a' | 'djb2'
-type Match = 'match' | 'differ' | 'pending' | 'rust-missing' | 'browser-missing'
-type WasmState = 'loading' | 'ready' | 'missing'
-
-interface HashView {
-  text: string
-  algo: Algo
-  bytes: Uint8Array
-  bits: Uint8Array
-  // 1 where a bit differs from the previous digest
-  changed: Uint8Array
-  // Null until there is a previous digest of the same algorithm to compare with
-  count: number | null
-  generation: number
-  match: Match
-}
-
-const MESSAGE = 'the quick brown fox'
-const ALGOS: { value: Algo; label: string }[] = [
-  { value: 'sha256', label: 'SHA-256' },
-  { value: 'crc32', label: 'CRC32' },
-  { value: 'fnv1a', label: 'FNV-1a' },
-  { value: 'djb2', label: 'djb2' }
-]
-const STEPS = ['A hash', 'A sealed message', 'Ciphers that do not work']
-const encoder = new TextEncoder()
+const CHAPTERS = ['A hash', 'A sealed message', 'Ciphers that do not work']
+const PLACES = 26
+// Height of the shell's bar, which stays over the top of the page
+const BAR = 56
 
 const noSubscribe = () => () => {}
-const hasSubtle = () => typeof crypto !== 'undefined' && !!crypto.subtle
 
-const bigEndian = (value: number) => new Uint8Array([value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255])
-const toBits = (bytes: Uint8Array) => Uint8Array.from(Array.from(bytes, byte => Array.from({ length: 8 }, (_, bit) => (byte >> (7 - bit)) & 1)).flat())
-
-async function digestOf(text: string, algo: Algo, wasm: WasmExports | null, wasmState: WasmState): Promise<{ bytes: Uint8Array; match: Match }> {
-  const data = encoder.encode(text)
-  if (algo !== 'sha256') {
-    if (!wasm) throw new Error('The Rust build is not loaded.')
-    const value = algo === 'crc32' ? wasm.crc32(data) : algo === 'fnv1a' ? wasm.fnv1a_hash(text) : wasm.simple_hash(text)
-    return { bytes: bigEndian(value >>> 0), match: 'pending' }
-  }
-  const rust = wasm ? wasm.sha256(data) : null
-  const browser = hasSubtle() ? new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)) : null
-  const bytes = rust ?? browser
-  if (!bytes) throw new Error('SHA-256 is not available in this browser.')
-  const match: Match = !rust ? (wasmState === 'loading' ? 'pending' : 'rust-missing') : !browser ? 'browser-missing' : bitDifference(rust, browser) === 0 ? 'match' : 'differ'
-  return { bytes, match }
-}
-
-// Loads the Rust build and hashes on request. Each call compares with the digest before it.
-function useHash() {
-  const wasm = useRef<WasmExports | null>(null)
-  const status = useRef<WasmState>('loading')
-  const sequence = useRef(0)
-  const latest = useRef<HashView | null>(null)
-  const [view, setView] = useState<HashView | null>(null)
-  const [wasmState, setWasmState] = useState<WasmState>('loading')
-  const [error, setError] = useState<string | null>(null)
-
-  const apply = useCallback(async (text: string, algo: Algo, compare = true) => {
-    const id = ++sequence.current
-    let out
-    try {
-      out = await digestOf(text, algo, wasm.current, status.current)
-    } catch (failure) {
-      if (id === sequence.current) setError(failure instanceof Error ? failure.message : 'Hashing failed.')
-      return
-    }
-    if (id !== sequence.current) return
-    const old = latest.current
-    const bits = toBits(out.bytes)
-    let next: HashView
-    if (compare) {
-      const before = old && old.algo === algo ? old : null
-      next = {
-        text,
-        algo,
-        bytes: out.bytes,
-        bits,
-        changed: before ? bits.map((bit, index) => (bit !== before.bits[index] ? 1 : 0)) : new Uint8Array(bits.length),
-        count: before ? bitDifference(before.bytes, out.bytes) : null,
-        generation: (old?.generation ?? 0) + 1,
-        match: out.match
-      }
-    } else if (old) {
-      next = { ...old, match: out.match }
-    } else {
-      return
-    }
-    latest.current = next
-    setError(null)
-    setView(next)
-  }, [])
-
-  const track = useCallback(
-    (loading: Promise<WasmExports>) => {
-      loading
-        .then(loaded => {
-          wasm.current = loaded
-          status.current = 'ready'
-          setWasmState('ready')
-        })
-        .catch(() => {
-          status.current = 'missing'
-          setWasmState('missing')
-        })
-        .then(() => {
-          const current = latest.current
-          if (current) apply(current.text, current.algo, false)
-        })
-    },
-    [apply]
-  )
-
-  useEffect(() => track(loadWasm()), [track])
-
-  const retry = () => {
-    status.current = 'loading'
-    setWasmState('loading')
-    track(loadWasm())
-  }
-
-  return { view, apply, wasmState, retry, error }
-}
-
-function matchText(match: Match): ReactNode {
-  if (match === 'match') return '✓ matches'
-  if (match === 'differ') return <span data-signal="change">differs</span>
-  if (match === 'pending') return 'checking'
-  if (match === 'browser-missing') return 'crypto.subtle unavailable'
-  return 'Rust build unavailable'
-}
-
-const percent = (count: number, total: number) => `${((count / total) * 100).toFixed(1)}%`
-
-// Crossfades its layers over 240 ms; only the active one can be read or focused
-function Visual({ step, layers }: { step: number; layers: ReactNode[] }) {
-  return (
-    <div className="crypto-visual">
-      {layers.map((layer, index) => (
-        <div key={index} className="crypto-layer" data-active={index === step}>
-          {layer}
-        </div>
-      ))}
-    </div>
-  )
-}
+const NOTES = (
+  <Notes slug="crypto">
+    <NotesSection title="What you are looking at">
+      <p>Three short chapters on how the locked posts on this blog stay locked. The first hashes a message, the second seals one with the code the blog uses, and the third breaks three ciphers that history has retired.</p>
+      <p>The same diamonds carry all three. In the first chapter each is one bit of a digest, in the second one bit of a message or its ciphertext, and in the third one letter, or one pair of bytes that match.</p>
+      <p>You can touch the picture. Click the wall to flip one bit of the message, click a bit of the ciphertext to flip it, and drag the letter stacks sideways to change the key. From the keyboard, F flips a bit, S seals, U unseals, B breaks the cipher and R resets. Every byte of the ciphertext is also a button in the column.</p>
+    </NotesSection>
+    <NotesSection title="How it works">
+      <p>The digest is SHA-256, worked out in Rust by the sha2 crate and again by the browser’s own crypto.subtle, and the two are compared on every edit. CRC32, FNV-1a and djb2 run in Rust. The entropy is Shannon entropy over the characters of the message.</p>
+      <p>Sealing starts from a master secret. HKDF-SHA-256 derives one key from it for each tag and one for each post. The message is compressed, then encrypted with AES-GCM under a random content key of its own, and that content key is locked up once for each way in, so any one key recovers it without knowing the others. A reader’s key carries a tag key, encrypted to their email. AES-GCM also signs what it encrypts, which is why one flipped bit stops it from opening at all.</p>
+      <p>Caesar is broken by trying all 26 shifts and keeping the one whose letter counts are closest to English. Substitution starts from the same counts, then swaps two letters at a time and keeps a swap if the pairs of letters look more like the public posts on this blog. XOR is broken one key byte at a time, for every key length up to 26. Each search runs in full first, and that is the time shown. The playback is slowed so you can follow it.</p>
+      <p>The master secret here comes from crypto.getRandomValues in this tab and is never stored. The real one lives outside the repositories and never enters a build, so nothing made here can open a real post. None of this is a guide to building your own cryptography. For real work use crypto.subtle, as this blog does.</p>
+    </NotesSection>
+    <NotesSource files={['src/lib/folio-crypto.ts', 'src/lib/classic-ciphers.ts', 'src/components/demo/crypto/gemField.ts', 'wasm/src/crypto.rs']} />
+  </Notes>
+)
 
 export function Cryptography() {
-  const { setReady, reducedMotion } = useDemoShell()
+  const { reducedMotion } = useDemoShell()
   const subtle = useSyncExternalStore(noSubscribe, hasSubtle, () => true)
-  const { view, apply, wasmState, retry, error } = useHash()
-  const [message, setMessage] = useState('')
-  const [algo, setAlgo] = useState<Algo>('sha256')
+  const { state: hash, run, rust, reset: resetHash, retry } = useHash()
   const [note, setNote] = useState<string | null>(null)
-  const [sealed, setSealed] = useState(initialSealed)
-  const [cipher, setCipher] = useState<CipherState>(initialCipher)
+  const [seal, setSeal] = useState(initialSeal)
+  const [cipher, setCipher] = useState(initialCipher)
   const [step, setStep] = useState(0)
-  const typing = useRef(0)
+  const [hot, setHot] = useState<number | null>(null)
+  const [hotStep, setHotStep] = useState(0)
+  if (hotStep !== step) {
+    setHotStep(step)
+    setHot(null)
+  }
+  const [visit, setVisit] = useState(0)
   const column = useRef<HTMLDivElement | null>(null)
 
-  useEffect(() => setReady(), [setReady])
-
-  // The entrance: the empty digest, then the message types itself in over a second
+  // The chapter in view is the last heading above the middle of the space the column has:
+  // the whole viewport, or what the pinned visual leaves below it on a phone
   useEffect(() => {
-    let cancelled = false
-    let delay = 0
-    apply('', 'sha256').then(() => {
-      if (cancelled) return
-      if (reducedMotion) {
-        setMessage(MESSAGE)
-        apply(MESSAGE, 'sha256')
-        return
-      }
-      delay = window.setTimeout(() => {
-        let length = 0
-        typing.current = window.setInterval(() => {
-          length += 1
-          const text = MESSAGE.slice(0, length)
-          setMessage(text)
-          apply(text, 'sha256')
-          if (length >= MESSAGE.length) window.clearInterval(typing.current)
-        }, 1000 / MESSAGE.length)
-      }, 300)
-    })
+    const headings = Array.from(column.current?.querySelectorAll<HTMLElement>('h2') ?? [])
+    let observer: IntersectionObserver | null = null
+    const observe = () => {
+      const pinned = column.current?.closest('.demo-scroll')?.firstElementChild?.getBoundingClientRect()
+      const stacked = !!pinned && pinned.width >= window.innerWidth * 0.9
+      const line = stacked ? (pinned.height + window.innerHeight) / 2 + BAR / 2 : window.innerHeight / 2
+      observer?.disconnect()
+      observer = new IntersectionObserver(
+        () => {
+          const above = headings.filter(heading => heading.getBoundingClientRect().top <= line)
+          setStep(Math.max(0, above.length - 1))
+        },
+        { rootMargin: `0px 0px ${Math.round(line - window.innerHeight)}px 0px`, threshold: [0, 1] }
+      )
+      headings.forEach(heading => observer?.observe(heading))
+    }
+    observe()
+    window.addEventListener('resize', observe)
     return () => {
-      cancelled = true
-      window.clearTimeout(delay)
-      window.clearInterval(typing.current)
+      observer?.disconnect()
+      window.removeEventListener('resize', observe)
     }
-  }, [apply, reducedMotion])
-
-  // The step in view is the last heading above the middle of the viewport
-  useEffect(() => {
-    const headings = Array.from(column.current?.querySelectorAll<HTMLElement>('[data-step]') ?? [])
-    const update = () => {
-      const above = headings.filter(heading => heading.getBoundingClientRect().top <= window.innerHeight / 2)
-      setStep(Math.max(0, above.length - 1))
-    }
-    const observer = new IntersectionObserver(update, { rootMargin: '0px 0px -50% 0px', threshold: [0, 1] })
-    headings.forEach(heading => observer.observe(heading))
-    update()
-    return () => observer.disconnect()
   }, [])
 
-  const edit = (text: string, next = algo) => {
-    window.clearInterval(typing.current)
-    setMessage(text)
-    apply(text, next)
-  }
+  // A key can start a chapter's action from anywhere on the page
+  const show = useCallback(
+    (chapter: number) => {
+      const section = column.current?.querySelectorAll('section')[chapter]
+      const top = section?.getBoundingClientRect().top ?? 0
+      const bottom = section?.getBoundingClientRect().bottom ?? 0
+      if (!section || (top < window.innerHeight / 2 && bottom > window.innerHeight / 2)) return
+      section.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' })
+    },
+    [reducedMotion]
+  )
+  const showSeal = useCallback(() => show(1), [show])
+  const showCipher = useCallback(() => show(2), [show])
 
-  const submit = (event: FormEvent) => {
-    event.preventDefault()
-    window.clearInterval(typing.current)
-    apply(message, algo)
-  }
+  const { message, algo } = hash
+  const flip = useCallback(() => {
+    show(0)
+    setHot(null)
+    const next = flipOneBit(message)
+    setNote(next ? next.note : 'There is nothing to flip. Type a message first.')
+    if (next) run(next.message, algo)
+  }, [message, algo, run, show])
 
-  const choose = (next: Algo) => {
-    window.clearInterval(typing.current)
-    setAlgo(next)
+  const reset = useCallback(() => {
+    resetHash()
     setNote(null)
-    apply(message, next)
-  }
+    setSeal(old => ({ ...initialSeal, beat: old.beat }))
+    setCipher(initialCipher)
+    setHot(null)
+    setVisit(count => count + 1)
+  }, [resetHash])
+  useShortcut('r', 'Reset', reset)
 
-  // Flips one bit of one ASCII character, keeping the result printable
-  const flipBit = () => {
-    const chars = Array.from(message)
-    const options: [number, number][] = []
-    chars.forEach((char, index) => {
-      const code = char.codePointAt(0) ?? 0
-      if (code >= 128) return
-      for (let bit = 0; bit < 7; bit += 1) if ((code ^ (1 << bit)) >= 32 && (code ^ (1 << bit)) < 127) options.push([index, bit])
+  const press = useCallback(
+    (hit: number) => {
+      if (step === 0) flip()
+      else if (step === 1) {
+        setHot(null)
+        setSeal(old => flipBit(old, hit))
+      } else setHot(old => (old === hit ? null : hit))
+    },
+    [step, flip]
+  )
+  // The block of the second chapter reports bits, and its readout is by byte
+  const hover = useCallback((hit: number | null) => setHot(hit === null ? null : step === 1 ? hit >> 3 : hit), [step])
+  const drag = useCallback((from: number, to: number) => {
+    setHot(null)
+    setCipher(old => {
+      if (old.cipher === 'caesar') return { ...old, shift: (old.shift + to - from + PLACES) % PLACES, reading: null, error: null }
+      const key = old.subKey.split('')
+      const letter = (place: number) => key.findIndex(char => char.toUpperCase().charCodeAt(0) - 65 === place)
+      const [a, b] = [letter(from), letter(to)]
+      if (a < 0 || b < 0) return old
+      ;[key[a], key[b]] = [key[b], key[a]]
+      return { ...old, subKey: key.join(''), reading: null, error: null }
     })
-    if (!options.length) return setNote('Nothing to flip. Type some plain text first.')
-    const [index, bit] = options[Math.floor(Math.random() * options.length)]
-    chars[index] = String.fromCharCode(chars[index].charCodeAt(0) ^ (1 << bit))
-    setNote(`Flipped bit ${bit} of character ${index + 1}. Bit 0 is the lowest.`)
-    edit(chars.join(''))
-  }
+  }, [])
 
-  const checksum = algo !== 'sha256'
-  const total = view?.bits.length ?? 256
-  const label = ALGOS.find(option => option.value === algo)?.label ?? ''
-  const entropy = `${shannonEntropy(message).toFixed(1)} bits per character`
-  const hex = view ? Array.from(view.bytes, byte => byte.toString(16).padStart(2, '0')).join('') : ''
-  const counter = view?.count == null ? 'Edit the message to flip bits' : `${view.count} of ${total} bits changed`
+  const { digest, count, history } = hash
+  const wall = useMemo(() => digest && { digest, count, history, hot: step === 0 ? hot : null }, [digest, count, history, hot, step])
+  const vault = useMemo(() => vaultOf(seal, subtle, step === 1 ? hot : null), [seal, subtle, hot, step])
+  const derived = useMemo(() => deriveCipher(cipher), [cipher])
+  const pattern = useMemo(() => patternOf(cipher, derived, step === 2 ? hot : null), [cipher, derived, hot, step])
+  const rows = useMemo(() => [hashRows(hash), sealRows(seal), cipherRows(cipher, derived)], [hash, seal, cipher, derived])
 
-  const hashRows: LedgerRow[] = [
-    { key: 'Bits changed', value: view?.count == null ? '—' : `${view.count} of ${total}` },
-    ...(checksum ? [] : [{ key: 'Digest matches the browser’s', value: view ? matchText(view.match) : '—' }]),
-    { key: 'Entropy', value: entropy }
+  const bits = (digest?.length ?? 32) * 8
+  const labels = [
+    `The ${algoLabel(algo)} of the message as a wall of ${bits} diamonds, filled for each 1 and hollow for each 0.`,
+    'The keys that seal the message. A master secret derives a tag key and a post key. Each opens one of eight locks, and each of those two locks holds the content key that encrypts the message below.',
+    pattern.kind === 'letters' ? 'How often each letter appears in the ciphertext, as stacks of diamonds over the counts of ordinary English.' : 'How many bytes of the ciphertext match when it is slid along by 1 to 26 places, as stacks of diamonds.'
   ]
+  const statuses = [count === null ? '' : `${count} of ${bits} bits changed`, vault.caption, pattern.caption ?? '']
 
-  const locks = sealed.sealed ? `${sealed.sealed.locks.length} (${sealed.real.filter(Boolean).length} real, ${sealed.real.filter(real => !real).length} decoy)` : '—'
-  const altered = !!sealed.body && !!sealed.original && sealed.body.some((byte, index) => byte !== sealed.original![index])
-  const sealRows: LedgerRow[] = [
-    { key: 'Message bytes', value: sealed.sealed ? sealed.messageBytes : '—' },
-    { key: 'Ciphertext bytes', value: sealed.body ? sealed.body.length : '—' },
-    { key: 'Locks', value: locks },
-    { key: 'Last unseal', value: sealed.unseal === 'none' ? '—' : sealed.unseal === 'ok' ? 'ok' : 'failed', signal: sealed.unseal === 'failed' ? 'change' : undefined }
-  ]
-
-  const cipherKey = cipher.active === 'Caesar' ? `shift ${cipher.shift}` : cipher.active === 'Substitution' ? cipher.subKey : cipher.xorKey
-  const cipherRows: LedgerRow[] = [
-    { key: 'Cipher', value: cipher.active },
-    { key: 'Key', value: cipherKey || '—' },
-    { key: 'Broken in', value: cipher.brokenMs === null ? '—' : `${(cipher.brokenMs / 1000).toFixed(1)} s` }
-  ]
-
-  const created: TreeNode[] = ['master']
-  const made: TreeNode[] = ['master', 'hkdfTag', 'hkdfPost', 'tagKey', 'postKey', 'content', 'aes', 'cipher']
-  const used: Record<SealedState['last'], TreeNode[]> = {
-    created: ['master'],
-    seal: ['content', 'aes', 'cipher'],
-    issue: ['hkdfTag', 'tagKey'],
-    unseal: ['content', 'aes', 'cipher'],
-    tamper: ['cipher']
-  }
-
-  const layers = [
+  const heading = (chapter: number): ReactNode => (
     <>
-      <figure className="crypto-figure">
-        {view && <AvalancheWall bits={view.bits} changed={reducedMotion ? null : view.changed} generation={view.generation} label={label} />}
-        <figcaption>
-          {view?.count == null ? counter : `${counter}  ${percent(view.count, total)}`}
-          <span className="demo-visually-hidden">{` ${label} digest ${hex}`}</span>
-        </figcaption>
-      </figure>
-      <Ledger placement="inline" rows={hashRows} label="Hash readouts" />
-    </>,
-    <>
-      <figure className="crypto-figure">
-        <KeyTree lit={sealed.sealed ? made : created} active={used[sealed.last]} altered={altered} />
-      </figure>
-      <Ledger placement="inline" rows={sealRows} label="Sealed message readouts" />
-    </>,
-    <>
-      <figure className="crypto-figure">
-        <FrequencyChart state={cipher} />
-      </figure>
-      <Ledger placement="inline" rows={cipherRows} label="Cipher readouts" />
+      <p className="crypto-part">Part {chapter + 1} of 3</p>
+      <h2>{CHAPTERS[chapter]}</h2>
+      <Ledger placement="inline" rows={rows[chapter]} label={`${CHAPTERS[chapter]}, readouts`} />
     </>
-  ]
+  )
 
   return (
     <>
-      <ScrollLayout visual={<Visual step={step} layers={layers} />}>
-        <div ref={column} className="crypto-column">
-          <h2 data-step="0">1 {STEPS[0]}</h2>
-          <p>A hash turns any message into a fixed-size digest. Change one character and about half of the 256 bits of a SHA-256 digest change, which is why the wall keeps flipping.</p>
-          <form className="crypto-form" onSubmit={submit}>
-            <label htmlFor="crypto-message">Message</label>
-            <input id="crypto-message" className="crypto-input" type="text" value={message} onChange={event => edit(event.target.value)} autoComplete="off" spellCheck={false} />
-            <p className="crypto-label">{entropy}</p>
-          </form>
-          <Segmented
-            label="Hash"
-            value={algo}
-            options={wasmState === 'ready' ? ALGOS : ALGOS.slice(0, 1)}
-            onChange={choose}
+      <ScrollLayout
+        visual={
+          <CryptoVisual
+            step={step}
+            wall={wall}
+            edit={hash.edit}
+            vault={vault}
+            pattern={pattern}
+            rows={rows[step]}
+            label={labels[step]}
+            status={statuses[step]}
+            onHover={hover}
+            onPress={press}
+            onDrag={drag}
           />
-          {wasmState === 'missing' && (
-            <Actions>
-              <span>Rust build unavailable, so the checksums are hidden.</span>
-              <Button onClick={retry}>Retry</Button>
-            </Actions>
-          )}
-          <Actions>
-            <Button onClick={flipBit}>Flip one bit</Button>
-            {note && <span role="status">{note}</span>}
-          </Actions>
-          {error && (
-            <p role="alert" data-signal="change">
-              {error}
-            </p>
-          )}
-          {view && (
-            <p className="crypto-digest">
-              <span className="crypto-label">{checksum ? `${label}, a checksum and not a hash function` : 'SHA-256'}</span>
-              <code>{hex.match(/.{1,32}/g)?.join('\n')}</code>
-              {!checksum && (
-                <span className="crypto-label">
-                  {view.match === 'rust-missing' ? 'Rust build unavailable' : <>Rust sha2 against the browser’s crypto.subtle: {matchText(view.match)}</>}
-                </span>
-              )}
-            </p>
-          )}
-          <p>
-            A checksum catches accidents. It is not built to resist anyone, so it can move far fewer bits than half. Pick one above, edit the last character and compare. A single edit of SHA-256 changes a number of bits spread around 128 with a standard deviation of 8, so 100 or 150 turns up now and then.
-          </p>
-          <h3>How fast is SHA-256?</h3>
-          <p>The same random buffer goes through Rust, hand-written JavaScript and the browser. All three digests must match. It runs in a worker when you press the button.</p>
-          <Benchmark />
-
-          <h2 data-step="1">2 {STEPS[1]}</h2>
-          <p>This is the scheme that locks some posts on this blog. Press Seal to encrypt a message, issue a key for a tag and unseal with it. Then change one byte of the ciphertext and unseal again.</p>
-          <SealedMessage state={sealed} onChange={setSealed} available={subtle} />
-          <p className="crypto-label">Keys made here are demo keys. They start with folio1_ because the library fixes that prefix, and they open nothing on the blog.</p>
-
-          <h2 data-step="2">3 {STEPS[2]}</h2>
-          <p>Three old ciphers, all weak. Caesar slides every letter along the alphabet. Substitution swaps each letter for another. XOR combines the message with a repeating key. Break the Caesar cipher to see why the first one fails: English letters are not equally common, and a shift keeps that pattern.</p>
-          <ClassicCiphers state={cipher} onChange={setCipher} />
+        }>
+        <div ref={column} className="crypto-column">
+          <section>
+            {heading(0)}
+            <HashChapter state={hash} rust={rust} run={run} retry={retry} note={note} onNote={setNote} onFlip={flip} onReset={reset} hot={step === 0 ? hot : null} onHot={setHot} />
+            <h3>How fast is SHA-256?</h3>
+            <p>One buffer of random bytes goes through Rust, hand-written JavaScript and the browser’s own crypto.subtle. All three digests have to match, and the time in Rust includes copying the bytes in.</p>
+            <Benchmark key={visit} />
+          </section>
+          <section>
+            {heading(1)}
+            <SealChapter state={seal} onChange={setSeal} available={subtle} onReset={reset} onShow={showSeal} hot={step === 1 ? hot : null} onHot={setHot} />
+          </section>
+          <section>
+            {heading(2)}
+            <CipherChapter state={cipher} derived={derived} onChange={setCipher} onReset={reset} onShow={showCipher} />
+          </section>
         </div>
       </ScrollLayout>
-      <Notes slug="crypto">
-        <NotesSection title="What you are looking at">
-          <p>The scheme that locks some posts on this blog, running in your browser with a throwaway secret. Step 2 calls the same code the blog does.</p>
-        </NotesSection>
-        <NotesSection title="How it works">
-          <p>Step 1 hashes your message with SHA-256 twice, once in Rust through the sha2 crate and once with the browser’s crypto.subtle, and ticks when the digests match. CRC32, FNV-1a and djb2 run in Rust and are checksums, not hash functions. Entropy is Shannon entropy over Unicode code points.</p>
-          <p>Step 2 derives a tag key and a post key from a master secret with HKDF-SHA-256. Each post has its own random content key, so the key that opens one post is never the key to another. That key is wrapped once per way of unlocking the post, here the post key and the tag key, so any one of them recovers it without sharing the others. Decoy locks pad the count to eight, so nobody can tell how many tags a post has. The body is encrypted with AES-GCM, which also detects changes: alter one byte and unsealing fails instead of returning garbage.</p>
-          <p>Step 3 holds three classical ciphers. Caesar is broken by trying all 26 shifts and keeping the one whose letter frequencies are closest to English. The scan is slowed so you can watch it.</p>
-          <p>The master secret here comes from crypto.getRandomValues in this tab and is never stored. The real one lives outside the repositories and never enters a build, so nothing made on this page can open a real post.</p>
-        </NotesSection>
-        <NotesSection title="What this is not">
-          <p>Nothing here is a tutorial on building your own cryptography. The ciphers in step 3 are broken on purpose. For real work, use crypto.subtle. This blog does.</p>
-        </NotesSection>
-        <NotesSource files={['src/lib/folio-crypto.ts', 'wasm/src/crypto.rs']} />
-      </Notes>
+      {NOTES}
     </>
   )
 }

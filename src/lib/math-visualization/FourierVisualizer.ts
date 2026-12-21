@@ -1,6 +1,7 @@
 import { ExhibitEvent, Placard, Readout, VisualizationControl } from '@/types/math-visualization'
 import { BaseMathVisualization, Rect } from './BaseMathVisualization'
-import { COLORS } from './tokens'
+import { PORTRAIT } from './portrait'
+import { COLORS, clamp, easeInOut } from './tokens'
 
 export interface Point {
   x: number
@@ -26,7 +27,12 @@ export const SAMPLES = 512
 // Frequencies -150 to 150 without zero: 300 circles at most
 export const MAX_FREQUENCY = 150
 const LAP_SECONDS = 12
-const PORTRAIT_URL = '/profile.svg'
+// How long the circles take to gather when a new shape arrives
+const GATHER_SECONDS = 2.4
+// The spectrum's heights are logarithms, from the largest circle down to this share of it
+const FLOOR = 1e-4
+// A press has to travel this far, in CSS pixels, to count as a drawing
+const SHORTEST = 40
 
 const SHAPES = [
   { label: 'Portrait outline', value: 'portrait' },
@@ -59,6 +65,20 @@ export function resample(path: Point[], count = SAMPLES): Point[] {
   return points
 }
 
+// cos and sin of n/count of a turn. Every angle in the transform is one of these.
+const turns = (count: number) => {
+  const cos = new Float64Array(count)
+  const sin = new Float64Array(count)
+  for (let n = 0; n < count; n++) {
+    cos[n] = Math.cos((2 * Math.PI * n) / count)
+    sin[n] = Math.sin((2 * Math.PI * n) / count)
+  }
+  return { cos, sin }
+}
+const TURNS = turns(SAMPLES)
+const turnsFor = (count: number) => (count === SAMPLES ? TURNS : turns(count))
+const wrap = (k: number, count: number) => ((k % count) + count) % count
+
 /**
  * A plain discrete Fourier transform of the path read as complex numbers.
  * The zero-frequency term is the centroid and is returned apart, so it is
@@ -66,15 +86,16 @@ export function resample(path: Point[], count = SAMPLES): Point[] {
  */
 export function transform(points: Point[], maxFrequency = MAX_FREQUENCY): { centre: Point; terms: Term[] } {
   const count = points.length
+  const { cos, sin } = turnsFor(count)
   const coefficient = (k: number) => {
     let re = 0
     let im = 0
-    for (let n = 0; n < count; n++) {
-      const angle = (-2 * Math.PI * k * n) / count
-      const cos = Math.cos(angle)
-      const sin = Math.sin(angle)
-      re += points[n].x * cos - points[n].y * sin
-      im += points[n].x * sin + points[n].y * cos
+    const step = wrap(-k, count)
+    for (let n = 0, at = 0; n < count; n++) {
+      re += points[n].x * cos[at] - points[n].y * sin[at]
+      im += points[n].x * sin[at] + points[n].y * cos[at]
+      at += step
+      if (at >= count) at -= count
     }
     return { re: re / count, im: im / count }
   }
@@ -89,62 +110,27 @@ export function transform(points: Point[], maxFrequency = MAX_FREQUENCY): { cent
   return { centre: { x: mean.re, y: mean.im }, terms }
 }
 
-/** Where the last circle's rim is at `turn` (0 to 1 around the lap), using the first `count` circles. */
-export function trace(centre: Point, terms: Term[], count: number, turn: number): Point {
-  let x = centre.x
-  let y = centre.y
-  const limit = Math.min(count, terms.length)
-  for (let i = 0; i < limit; i++) {
-    const angle = 2 * Math.PI * terms[i].frequency * turn + terms[i].phase
-    x += terms[i].amplitude * Math.cos(angle)
-    y += terms[i].amplitude * Math.sin(angle)
-  }
-  return { x, y }
-}
-
-/** The whole lap, sampled at the same instants as the input path. */
-export function reconstruct(centre: Point, terms: Term[], count: number, samples = SAMPLES): Point[] {
-  return Array.from({ length: samples }, (_, i) => trace(centre, terms, count, i / samples))
-}
-
-// A cubic Bézier as `steps` straight pieces, without its first point
-const flatten = (from: Point, a: Point, b: Point, to: Point, steps = 8): Point[] =>
-  Array.from({ length: steps }, (_, i) => {
-    const t = (i + 1) / steps
-    const u = 1 - t
-    return {
-      x: u * u * u * from.x + 3 * u * u * t * a.x + 3 * u * t * t * b.x + t * t * t * to.x,
-      y: u * u * u * from.y + 3 * u * u * t * a.y + 3 * u * t * t * b.y + t * t * t * to.y
-    }
-  })
-
 /**
- * The longest closed subpath in an SVG whose paths use only M, C and Z with a
- * translate transform, which is how public/profile.svg is written.
+ * The whole lap drawn by the first `count` circles, sampled at the same
+ * instants as the input path. A fraction of a circle counts as that much of
+ * its size, so the lap changes smoothly as circles join.
  */
-export function longestClosedPath(svg: string): Point[] {
-  let best: Point[] = []
-  let bestLength = 0
-  for (const match of svg.matchAll(/<path d="([^"]+)"[^>]*?transform="translate\(([-\d.]+),([-\d.]+)\)"/g)) {
-    const dx = Number(match[2])
-    const dy = Number(match[3])
-    for (const subpath of match[1].split('M').slice(1)) {
-      if (!subpath.includes('Z')) continue
-      const numbers = (subpath.match(/-?\d*\.?\d+(?:e-?\d+)?/g) ?? []).map(Number)
-      const points: Point[] = [{ x: numbers[0] + dx, y: numbers[1] + dy }]
-      for (let i = 2; i + 5 < numbers.length; i += 6) {
-        const at = (offset: number) => ({ x: numbers[i + offset] + dx, y: numbers[i + offset + 1] + dy })
-        points.push(...flatten(points[points.length - 1], at(0), at(2), at(4)))
-      }
-      let length = 0
-      for (let i = 1; i < points.length; i++) length += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
-      if (length > bestLength) {
-        bestLength = length
-        best = points
-      }
+export function reconstruct(centre: Point, terms: Term[], count: number, samples = SAMPLES): Point[] {
+  const { cos, sin } = turnsFor(samples)
+  const lap = Array.from({ length: samples }, () => ({ ...centre }))
+  for (let i = 0; i < Math.min(Math.ceil(count), terms.length); i++) {
+    const share = Math.min(1, count - i) * terms[i].amplitude
+    const re = share * Math.cos(terms[i].phase)
+    const im = share * Math.sin(terms[i].phase)
+    const step = wrap(terms[i].frequency, samples)
+    for (let n = 0, at = 0; n < samples; n++) {
+      lap[n].x += re * cos[at] - im * sin[at]
+      lap[n].y += re * sin[at] + im * cos[at]
+      at += step
+      if (at >= samples) at -= samples
     }
   }
-  return best
+  return lap
 }
 
 // Centre a path on the origin and scale it so its longer side spans -1 to 1
@@ -158,6 +144,10 @@ const fit = (path: Point[]): Point[] => {
   const scale = 2 / Math.max(width, height, 1e-9)
   return path.map(point => ({ x: (point.x - minX - width / 2) * scale, y: (point.y - minY - height / 2) * scale }))
 }
+
+// The portrait's pairs as points
+const portrait = (): Point[] =>
+  Array.from({ length: PORTRAIT.length / 2 }, (_, i) => ({ x: PORTRAIT[2 * i], y: PORTRAIT[2 * i + 1] }))
 
 const SQUARE: Point[] = [
   { x: -0.8, y: -0.8 },
@@ -221,6 +211,18 @@ const clef = (): Point[] => {
   return [...forward, ...[...forward].reverse()]
 }
 
+const PRESETS: Record<string, () => Point[]> = {
+  portrait: () => fit(portrait()),
+  clef: () => fit(clef()),
+  square: () => SQUARE
+}
+
+const lengthOf = (path: Point[]) => {
+  let length = 0
+  for (let i = 1; i < path.length; i++) length += Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)
+  return length
+}
+
 export class FourierVisualizer extends BaseMathVisualization<FourierParameters> {
   readonly id = 'fourier'
   readonly name = 'Fourier'
@@ -233,9 +235,14 @@ export class FourierVisualizer extends BaseMathVisualization<FourierParameters> 
   private lap: Point[] = []
   private error = 0
   private turn = 0
+  // How many circles the lap on screen is made of. It follows the slider, and
+  // climbs from one whenever a new shape arrives.
+  private shown = 0
+  private gather = 1
   private stroke: Point[] | null = null
-  private portrait: Point[] | null = null
-  private portraitFailed = false
+  private strokeRead = 0
+  // A press that never moved: the note says what to do instead
+  private nudge = false
   private hover: Point | null = null
   private highlight: number | null = null
   private drawn = 0
@@ -249,40 +256,24 @@ export class FourierVisualizer extends BaseMathVisualization<FourierParameters> 
     if (!this.path.length) this.loadShape()
   }
 
+  cleanup(): void {
+    this.stroke = null
+    this.hover = null
+    super.cleanup()
+  }
+
   // Pixels per path unit, and where the path's origin sits on the stage. A
   // preset is fitted to the clear space; a drawing stays where it was drawn.
-  private get frame(): { unit: number; x: number; y: number } {
+  private frame(extent = this.extent): { unit: number; x: number; y: number } {
     const { above, beside } = this.clearRects()
-    const fitted = (rect: Rect) => Math.min(rect.width / this.extent.x, rect.height / this.extent.y) * 0.42
+    const fitted = (rect: Rect) => Math.min(rect.width / extent.x, rect.height / extent.y) * 0.46
     const rect = fitted(beside) > fitted(above) ? beside : above
     return { unit: fitted(rect), x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
   }
 
   private loadShape(): void {
-    const shape = this.parameters.shape
-    if (shape === 'square') this.setPath(resample(SQUARE))
-    else if (shape === 'clef') this.setPath(resample(fit(clef())))
-    else if (shape === 'own') this.setPath([])
-    else if (this.portrait) this.setPath(this.portrait)
-    else this.fetchPortrait()
-  }
-
-  // Sampled once, the first time the exhibit asks for it
-  private async fetchPortrait(): Promise<void> {
-    try {
-      const response = await fetch(PORTRAIT_URL)
-      if (!response.ok) throw new Error(String(response.status))
-      const outline = longestClosedPath(await response.text())
-      if (outline.length < 3) throw new Error('no closed path')
-      this.portrait = resample(fit(outline))
-      this.portraitFailed = false
-    } catch {
-      this.portraitFailed = true
-    }
-    if (this.parameters.shape === 'portrait') {
-      this.setPath(this.portrait ?? [])
-      this.emit()
-    }
+    const preset = PRESETS[this.parameters.shape]
+    this.setPath(preset ? resample(preset()) : [])
   }
 
   private setPath(path: Point[]): void {
@@ -295,124 +286,194 @@ export class FourierVisualizer extends BaseMathVisualization<FourierParameters> 
     }
     this.turn = 0
     this.highlight = null
-    const result = path.length ? transform(path) : { centre: { x: 0, y: 0 }, terms: [] }
-    this.centre = result.centre
-    this.terms = result.terms
-    this.rebuild()
+    this.read(path)
+    this.gather = this.still ? 1 : 0
+    this.rebuild(this.still ? this.parameters.circles : 1)
   }
 
-  // The lap and its error, recomputed whenever the circle count changes
-  private rebuild(): void {
+  private read(path: Point[]): void {
+    const { centre, terms } = path.length ? transform(path) : { centre: { x: 0, y: 0 }, terms: [] }
+    this.centre = centre
+    this.terms = terms
+  }
+
+  // Nothing eases while the stage is paused or the visitor prefers it still
+  private get still(): boolean {
+    return this.paused || !!this.host?.reducedMotion
+  }
+
+  // The lap drawn by `count` circles, and how far it is from the drawing
+  private rebuild(count: number): void {
     const { path } = this
-    this.lap = path.length ? reconstruct(this.centre, this.terms, this.parameters.circles, path.length) : []
+    this.shown = count
+    this.lap = path.length ? reconstruct(this.centre, this.terms, count, path.length) : []
     let sum = 0
-    this.lap.forEach((point, i) => {
-      sum += (point.x - path[i].x) ** 2 + (point.y - path[i].y) ** 2
-    })
+    for (let i = 0; i < path.length; i++) sum += (this.lap[i].x - path[i].x) ** 2 + (this.lap[i].y - path[i].y) ** 2
     this.error = path.length ? Math.sqrt(sum / path.length) : 0
+    this.dirty = true
+  }
+
+  // Move the circle count on screen towards the one asked for
+  private follow(deltaTime: number): void {
+    const { circles } = this.parameters
+    if (this.shown === circles || !this.path.length) return
+    if (this.still) this.rebuild(circles)
+    else if (this.gather < 1) {
+      this.gather = Math.min(1, this.gather + deltaTime / GATHER_SECONDS)
+      // Even steps in the logarithm: the first few circles matter most
+      this.rebuild(this.gather < 1 ? Math.pow(circles, easeInOut(this.gather)) : circles)
+    } else {
+      const next = this.shown + (circles - this.shown) * (1 - Math.exp(-deltaTime * 14))
+      this.rebuild(Math.abs(next - circles) < 0.05 ? circles : next)
+    }
+    this.emitSoon()
   }
 
   update(deltaTime: number): void {
+    this.follow(deltaTime)
+    if (this.path.length && deltaTime > 0) {
+      this.turn = (this.turn + (deltaTime * this.parameters.speed) / LAP_SECONDS) % 1
+      this.dirty = true
+    }
+    if (!this.dirty) return
     const ctx = this.begin()
     if (!ctx) return
-    this.turn = (this.turn + (deltaTime * this.parameters.speed) / LAP_SECONDS) % 1
-    const { unit, x: ox, y: oy } = this.frame
-    const place = (point: Point) => ({ x: ox + point.x * unit, y: oy + point.y * unit })
+    this.dirty = false
     ctx.lineJoin = 'round'
+    if (this.stroke && this.stroke.length > 2) this.drawStroke(ctx, this.stroke)
+    else if (this.path.length) this.drawLap(ctx)
+    else this.setDrawn(0)
+  }
+
+  // The stroke being drawn right now, with the line that will close it
+  private drawStroke(ctx: CanvasRenderingContext2D, stroke: Point[]): void {
     ctx.lineCap = 'round'
+    ctx.strokeStyle = COLORS.white
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    stroke.forEach((point, i) => (i ? ctx.lineTo(point.x, point.y) : ctx.moveTo(point.x, point.y)))
+    ctx.stroke()
+    ctx.strokeStyle = COLORS.dim
+    ctx.lineWidth = 1
+    ctx.setLineDash([2, 6])
+    ctx.beginPath()
+    ctx.moveTo(stroke[stroke.length - 1].x, stroke[stroke.length - 1].y)
+    ctx.lineTo(stroke[0].x, stroke[0].y)
+    ctx.stroke()
+    ctx.setLineDash([])
+    this.setDrawn(0)
+    // The spectrum follows the pen
+    if (stroke.length === this.strokeRead || stroke.length < 8 || lengthOf(stroke) < SHORTEST) return
+    this.strokeRead = stroke.length
+    this.read(resample(stroke))
+    this.emitSoon()
+  }
 
-    // The stroke being drawn right now. A press that has not moved is not one yet.
-    if (this.stroke && this.stroke.length > 2) {
-      ctx.strokeStyle = COLORS.white
-      ctx.lineWidth = 2
-      ctx.beginPath()
-      this.stroke.forEach((point, i) => (i ? ctx.lineTo(point.x, point.y) : ctx.moveTo(point.x, point.y)))
-      ctx.stroke()
-      this.setDrawn(0)
-      return
-    }
-    if (!this.path.length) return this.setDrawn(0)
+  private drawLap(ctx: CanvasRenderingContext2D): void {
+    const { unit, x: ox, y: oy } = this.frame()
+    const { lap, path, terms } = this
+    const { showCircles, showDrawing } = this.parameters
 
-    if (this.parameters.showDrawing) {
+    if (showDrawing) {
       ctx.strokeStyle = COLORS.dim
+      ctx.globalAlpha = 0.7
       ctx.lineWidth = 1
       ctx.beginPath()
-      this.path.forEach((point, i) => {
-        const p = place(point)
-        if (i) ctx.lineTo(p.x, p.y)
-        else ctx.moveTo(p.x, p.y)
-      })
+      path.forEach((point, i) => (i ? ctx.lineTo(ox + point.x * unit, oy + point.y * unit) : ctx.moveTo(ox + point.x * unit, oy + point.y * unit)))
       ctx.closePath()
       ctx.stroke()
     }
 
+    // Where each circle's centre is now. Each sits on the rim of the one before,
+    // and the rim of the last is the pen.
+    const limit = Math.min(Math.ceil(this.shown), terms.length)
+    const joints: { x: number; y: number; radius: number }[] = []
+    let penX = ox + this.centre.x * unit
+    let penY = oy + this.centre.y * unit
+    for (let i = 0; i < limit; i++) {
+      const radius = terms[i].amplitude * unit * Math.min(1, this.shown - i)
+      const angle = 2 * Math.PI * terms[i].frequency * this.turn + terms[i].phase
+      joints.push({ x: penX, y: penY, radius })
+      penX += radius * Math.cos(angle)
+      penY += radius * Math.sin(angle)
+    }
+
     // The trace: the whole lap, brightest just behind the pen. It does not
     // depend on the circles being shown.
-    const count = this.lap.length
-    const pen = Math.floor(this.turn * count)
-    const bands = 16
+    const count = lap.length
+    const at = Math.floor(this.turn * count)
+    const bands = 32
+    ctx.lineCap = 'butt'
     ctx.strokeStyle = COLORS.white
     ctx.lineWidth = 2
     for (let band = 0; band < bands; band++) {
-      ctx.globalAlpha = 1 - 0.8 * (band / (bands - 1))
+      ctx.globalAlpha = 0.4 + 0.6 * Math.pow(1 - band / (bands - 1), 2)
       ctx.beginPath()
-      const first = Math.floor((band * count) / bands)
+      if (band === 0) ctx.moveTo(penX, penY)
       const last = Math.floor(((band + 1) * count) / bands)
-      for (let age = first; age <= last; age++) {
-        const p = place(this.lap[(((pen - age) % count) + count) % count])
-        if (age === first) ctx.moveTo(p.x, p.y)
-        else ctx.lineTo(p.x, p.y)
+      for (let age = Math.floor((band * count) / bands); age <= last; age++) {
+        const point = lap[wrap(at - age, count)]
+        ctx.lineTo(ox + point.x * unit, oy + point.y * unit)
       }
       ctx.stroke()
     }
-    ctx.globalAlpha = 1
 
-    // The circles, each centred on the rim of the one before
-    const limit = Math.min(this.parameters.circles, this.terms.length)
-    const show = this.parameters.showCircles
-    let centre = place(this.centre)
-    let nearest: number | null = null
-    let nearestGap = 8
-    ctx.lineWidth = 1
-    for (let i = 0; i < limit; i++) {
-      const term = this.terms[i]
-      const radius = term.amplitude * unit
-      const angle = 2 * Math.PI * term.frequency * this.turn + term.phase
-      const rim = { x: centre.x + radius * Math.cos(angle), y: centre.y + radius * Math.sin(angle) }
-      if (show) {
-        const lit = term.frequency === this.highlight
-        ctx.strokeStyle = lit ? COLORS.white : COLORS.bone
-        ctx.globalAlpha = lit ? 1 : 0.28
-        ctx.lineWidth = lit ? 2 : 1
-        ctx.beginPath()
-        ctx.arc(centre.x, centre.y, radius, 0, 2 * Math.PI)
-        ctx.stroke()
-        ctx.globalAlpha = lit ? 1 : 0.6
-        ctx.beginPath()
-        ctx.moveTo(centre.x, centre.y)
-        ctx.lineTo(rim.x, rim.y)
-        ctx.stroke()
-        if (this.hover) {
-          const gap = Math.abs(Math.hypot(this.hover.x - centre.x, this.hover.y - centre.y) - radius)
-          if (gap < nearestGap) {
-            nearestGap = gap
-            nearest = term.frequency
-          }
-        }
-      }
-      centre = rim
-    }
+    if (showCircles) this.drawCircles(ctx, joints, penX, penY)
     ctx.globalAlpha = 1
-    this.setDrawn(show ? limit : 0)
-    if (this.hover && nearest !== this.highlight) {
-      this.highlight = nearest
-      this.emit()
-    }
-
+    this.setDrawn(showCircles ? limit : 0)
     ctx.fillStyle = COLORS.white
     ctx.beginPath()
-    ctx.arc(centre.x, centre.y, 3, 0, 2 * Math.PI)
+    ctx.arc(penX, penY, 3.5, 0, 2 * Math.PI)
     ctx.fill()
+  }
+
+  private drawCircles(ctx: CanvasRenderingContext2D, joints: { x: number; y: number; radius: number }[], penX: number, penY: number): void {
+    // Hovering lights the circle whose rim is nearest
+    if (this.hover) {
+      const { x, y } = this.hover
+      let nearest: number | null = null
+      let gap = 8
+      joints.forEach((joint, i) => {
+        const away = Math.abs(Math.hypot(x - joint.x, y - joint.y) - joint.radius)
+        if (away >= gap) return
+        gap = away
+        nearest = this.terms[i].frequency
+      })
+      if (nearest !== this.highlight) {
+        this.highlight = nearest
+        this.emit()
+      }
+    }
+
+    ctx.strokeStyle = COLORS.bone
+    ctx.lineWidth = 1
+    // Every ring in one path, fainter than the arm that joins them
+    ctx.globalAlpha = 0.3
+    ctx.beginPath()
+    for (const { x, y, radius } of joints) {
+      if (radius < 1) continue
+      ctx.moveTo(x + radius, y)
+      ctx.arc(x, y, radius, 0, 2 * Math.PI)
+    }
+    ctx.stroke()
+    ctx.globalAlpha = 0.75
+    ctx.beginPath()
+    joints.forEach(({ x, y }, i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)))
+    ctx.lineTo(penX, penY)
+    ctx.stroke()
+
+    const lit = this.highlight === null ? -1 : this.terms.findIndex(term => term.frequency === this.highlight)
+    if (lit < 0 || lit >= joints.length) return
+    const { x, y, radius } = joints[lit]
+    const rim = joints[lit + 1] ?? { x: penX, y: penY }
+    ctx.globalAlpha = 1
+    ctx.strokeStyle = COLORS.white
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    ctx.arc(x, y, Math.max(radius, 3), 0, 2 * Math.PI)
+    ctx.moveTo(x, y)
+    ctx.lineTo(rim.x, rim.y)
+    ctx.stroke()
   }
 
   private setDrawn(count: number): void {
@@ -422,46 +483,65 @@ export class FourierVisualizer extends BaseMathVisualization<FourierParameters> 
   }
 
   handleInteraction(event: ExhibitEvent): boolean {
-    if (event.type === 'down') {
-      this.stroke = [{ x: event.x, y: event.y }]
-      this.hover = null
-      return true
-    }
-    if (event.type === 'move') {
-      if (event.pressed && this.stroke) {
-        this.stroke.push({ x: event.x, y: event.y })
+    switch (event.type) {
+      case 'down':
+        // A second finger does not join the drawing
+        if (event.touches > 1) return true
+        this.stroke = [{ x: event.x, y: event.y }]
+        this.strokeRead = 0
+        this.hover = null
+        this.nudge = false
+        this.dirty = true
+        return true
+      case 'move':
+        this.dirty = true
+        if (event.pressed && this.stroke && event.touches === 1) {
+          this.stroke.push({ x: event.x, y: event.y })
+          return true
+        }
+        // Hovering lights the circle under the pointer and its bar. Nothing else.
+        if (!event.pressed) this.hover = { x: event.x, y: event.y }
+        return false
+      case 'up':
+        if (!this.stroke || event.touches > 0) return false
+        this.finishStroke(this.stroke)
+        this.stroke = null
+        return true
+      case 'key': {
+        const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+        if (!step) return false
+        this.setParameter('circles', clamp(this.parameters.circles + step * (event.shift ? 10 : 1), 1, 2 * MAX_FREQUENCY))
         return true
       }
-      // Hovering lights the circle under the pointer and its bar. Nothing else.
-      if (!event.pressed) this.hover = { x: event.x, y: event.y }
-      return false
+      default:
+        return false
     }
-    if (event.type === 'up' && this.stroke) {
-      const stroke = this.stroke
-      this.stroke = null
-      let length = 0
-      for (let i = 1; i < stroke.length; i++) length += Math.hypot(stroke[i].x - stroke[i - 1].x, stroke[i].y - stroke[i - 1].y)
-      // A click is not a drawing
-      if (stroke.length < 8 || length < 40) return true
-      const { unit, x, y } = this.frame
-      this.parameters = { ...this.parameters, shape: 'own' }
-      this.setPath(resample(stroke.map(point => ({ x: (point.x - x) / unit, y: (point.y - y) / unit }))))
-      this.emit()
-      return true
-    }
-    return false
   }
 
-  // One bar per frequency, lowest on the left. Heights are square roots of
-  // the amplitudes, so the small circles can be seen at all.
+  private finishStroke(stroke: Point[]): void {
+    // A click is not a drawing
+    if (stroke.length < 8 || lengthOf(stroke) < SHORTEST) {
+      this.nudge = true
+      this.dirty = true
+      this.emit()
+      return
+    }
+    // Read against the frame a drawing is shown in, so it stays where it was drawn
+    const { unit, x, y } = this.frame({ x: 1, y: 1 })
+    this.parameters = { ...this.parameters, shape: 'own' }
+    this.setPath(resample(stroke.map(point => ({ x: (point.x - x) / unit, y: (point.y - y) / unit }))))
+    this.emit()
+  }
+
+  // One bar per frequency, lowest on the left. Heights are logarithms, so the
+  // small circles can be seen beside the largest, which is 10,000 times their size.
   getSpectrum(): { frequency: number; height: number; used: boolean; lit: boolean }[] {
     const peak = this.terms[0]?.amplitude || 1
-    const limit = this.parameters.circles
     return this.terms
       .map((term, rank) => ({
         frequency: term.frequency,
-        height: Math.sqrt(term.amplitude / peak),
-        used: rank < limit,
+        height: clamp(1 - Math.log10(term.amplitude / peak + 1e-12) / Math.log10(FLOOR), 0, 1),
+        used: rank < this.shown,
         lit: term.frequency === this.highlight
       }))
       .sort((a, b) => a.frequency - b.frequency)
@@ -472,56 +552,73 @@ export class FourierVisualizer extends BaseMathVisualization<FourierParameters> 
     this.hover = null
     if (this.highlight === frequency) return
     this.highlight = frequency
+    this.dirty = true
     this.emit()
+  }
+
+  // The lit circle's radius on the stage, in CSS pixels
+  get litRadius(): number {
+    const term = this.terms.find(entry => entry.frequency === this.highlight)
+    return term ? term.amplitude * this.frame().unit : 0
   }
 
   protected onParameterChange(key: keyof FourierParameters): void {
     if (key === 'shape') this.loadShape()
-    if (key === 'circles') this.rebuild()
+    // The slider takes over from a gathering that is still under way
+    if (key === 'circles') this.gather = 1
+  }
+
+  protected onReset(): void {
+    this.loadShape()
   }
 
   getControls(): VisualizationControl[] {
+    const own = this.parameters.shape === 'own'
     return [
-      this.choice('shape', 'Shape', SHAPES),
       this.slider('circles', 'Circles', 1, 2 * MAX_FREQUENCY, 1),
+      this.choice('shape', 'Shape', SHAPES),
       this.slider('speed', 'Speed', 0.1, 3, 0.1, { format: value => `${value.toFixed(1)}x` }),
       this.toggle('showCircles', 'Show circles'),
-      this.toggle('showDrawing', 'Show your drawing'),
-      this.button('clear', 'Clear', () => {
-        this.parameters = { ...this.parameters, shape: 'own' }
-        this.setPath([])
-        this.emit()
-      })
+      this.toggle('showDrawing', 'Show drawing'),
+      ...(own
+        ? [
+            this.button('clear', 'Clear drawing', () => {
+              this.setPath([])
+              this.emit()
+            }, { disabled: !this.path.length })
+          ]
+        : []),
+      this.resetButton()
     ]
   }
 
   getPlacard(): Placard {
-    const note =
-      this.parameters.shape === 'portrait' && this.portraitFailed
-        ? 'The portrait outline did not load. Pick another shape, or draw your own.'
-        : !this.path.length && this.parameters.shape === 'own'
-          ? 'Press and draw a shape on the stage.'
-          : undefined
     return {
       title: 'Fourier',
       formula: 'z(t) = Σ cₖ e^(ikt)',
-      text: 'Any closed drawing is a sum of circles turning at whole-number speeds. Draw on the stage, then drag Circles up from 1 and watch the trace find the shape.',
-      note
+      text: 'Any closed drawing is a sum of circles turning at whole-number speeds. Drag Circles up from 1 and the trace finds the shape, or draw your own on the stage.',
+      note: this.nudge && this.path.length ? 'Keep the button or your finger down to draw.' : undefined,
+      prompt: this.path.length || this.stroke ? undefined : 'Press and draw a shape here. It closes itself when you let go.'
     }
   }
 
+  private get errorText(): string {
+    return `${(this.error * this.frame().unit).toFixed(1)} px`
+  }
+
   getLedger(): Readout[] {
+    const drawn = this.path.length > 0
     return [
-      { key: 'Points', value: String(this.path.length) },
-      { key: 'Circles', value: String(Math.min(this.parameters.circles, this.terms.length)) },
-      { key: 'Error', value: this.path.length ? `${(this.error * this.frame.unit).toFixed(1)} px RMS` : 'none' }
+      { key: 'Drawing', value: drawn ? `${this.path.length} points` : 'none yet' },
+      { key: 'One lap', value: `${(LAP_SECONDS / this.parameters.speed).toFixed(1)} s` },
+      { key: 'Error', value: drawn ? `${this.errorText} from the drawing, RMS` : 'none yet' }
     ]
   }
 
   describe(): string {
     if (!this.path.length) return 'An empty stage, waiting for a drawing.'
     const shape = SHAPES.find(entry => entry.value === this.parameters.shape)?.label ?? ''
-    return `${shape}, retraced by ${this.parameters.circles} circles, ${(this.error * this.frame.unit).toFixed(1)} pixels from the drawing on average.`
+    return `${shape}, retraced by ${this.parameters.circles} circles, ${this.errorText} from the drawing on average.`
   }
 
   getData(): Record<string, string> {

@@ -4,20 +4,26 @@
 // the Turbopack production build.
 
 import type { WasmStatus, WorkloadResult } from './bench'
+import type { Recording } from './bench-workloads'
+
+export interface RunOptions {
+  onSample?: (sideId: string, ms: number, index: number) => void
+  // Asks for a recording of each engine's run, delivered before the timing starts
+  onRecording?: (lanes: Record<string, Recording>) => void
+  // Samples per side, 30 unless given
+  samples?: number
+}
 
 export interface BenchClient {
   status(): Promise<WasmStatus>
-  run(workloadId: string, size: number, handlers?: { onSample?: (sideId: string, ms: number, index: number) => void }): Promise<WorkloadResult>
-  race(workloadId: string, size: number, onProgress: (sideId: string, fraction: number, chunk: unknown) => void): Promise<void>
+  run(workloadId: string, size: number, options?: RunOptions): Promise<WorkloadResult>
   cancel(): void
   dispose(): void
 }
 
-interface Pending {
+interface Pending extends RunOptions {
   resolve: (value: never) => void
   reject: (error: Error) => void
-  onSample?: (sideId: string, ms: number, index: number) => void
-  onProgress?: (sideId: string, fraction: number, chunk: unknown) => void
 }
 
 interface Port {
@@ -41,13 +47,13 @@ export function createBenchClient(): BenchClient {
     if (m.type === 'status') {
       const p = pending.get(0)
       pending.delete(0)
-      p?.resolve({ wasm: m.wasm, error: m.error, info: m.info } as never)
+      p?.resolve({ wasm: m.wasm, error: m.error, info: m.info, timerMs: m.timerMs } as never)
       return
     }
     const p = pending.get(m.id as number)
     if (!p) return
     if (m.type === 'sample') p.onSample?.(m.side as string, m.ms as number, m.index as number)
-    else if (m.type === 'progress') p.onProgress?.(m.side as string, m.fraction as number, m.chunk)
+    else if (m.type === 'recording') p.onRecording?.(m.lanes as Record<string, Recording>)
     else {
       pending.delete(m.id as number)
       if (m.type === 'result') p.resolve(m.result as never)
@@ -89,11 +95,9 @@ export function createBenchClient(): BenchClient {
       }
       return statusCache
     },
-    run(workload, size, handlers) {
-      return send<WorkloadResult>(nextId++, { type: 'run', workload, size }, { onSample: handlers?.onSample })
-    },
-    race(workload, size, onProgress) {
-      return send<void>(nextId++, { type: 'race', workload, size }, { onProgress })
+    run(workload, size, options = {}) {
+      const { onSample, onRecording, samples } = options
+      return send<WorkloadResult>(nextId++, { type: 'run', workload, size, samples, record: !!onRecording }, { onSample, onRecording })
     },
     cancel() {
       port?.terminate()

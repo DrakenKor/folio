@@ -4,6 +4,7 @@ import { KeyboardEvent, useEffect, useRef, useState, useSyncExternalStore } from
 import { useDemoShell } from '@/components/demo/DemoShell'
 import { StageInput, StagePointer, StageSize, useStage } from '@/hooks/useStage'
 import { GalleryManager } from '@/lib/math-visualization/GalleryManager'
+import { GUTTER, PHONE_GUTTER, RAIL, TOP } from '@/lib/math-visualization/tokens'
 import { ExhibitEvent, ExhibitSize, GalleryHost, MathVisualization, Renderer } from '@/types/math-visualization'
 
 // Re-render when the exhibit says its state has changed
@@ -11,8 +12,9 @@ export const useExhibit = (exhibit: MathVisualization) =>
   useSyncExternalStore(exhibit.subscribe, exhibit.getVersion, exhibit.getVersion)
 
 const FADE_MS = 240
-const TOP = 108
-const RAIL = 368
+// The shell's breakpoint for the bottom sheet. Measured on the window, as the
+// stylesheet does, because a scrollbar makes the stage narrower than that.
+const PHONE_QUERY = '(max-width: 767px)'
 
 export interface Corner {
   width: number
@@ -22,13 +24,14 @@ export interface Corner {
 // The part of the stage the chrome leaves clear: under the tabs and beside
 // the rail, with the placard block in its bottom left corner
 const fit = (size: StageSize, corner: Corner): ExhibitSize => {
-  const phone = size.cssWidth < 768
-  const gutter = phone ? 16 : 24
+  const phone = window.matchMedia(PHONE_QUERY).matches
+  const gutter = phone ? PHONE_GUTTER : GUTTER
   return {
     width: size.cssWidth,
     height: size.cssHeight,
     ratio: size.ratio,
-    safe: { top: TOP, left: gutter, right: phone ? gutter : RAIL, bottom: phone ? 12 : 24 },
+    phone,
+    safe: { top: TOP, left: gutter, right: phone ? gutter : RAIL, bottom: phone ? 12 : GUTTER },
     corner
   }
 }
@@ -65,12 +68,14 @@ interface ExhibitHostProps {
  */
 export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHostProps) {
   const { paused, setPaused, reducedMotion } = useDemoShell()
+  const element = useRef<HTMLDivElement | null>(null)
   const glCanvas = useRef<HTMLCanvasElement | null>(null)
   const flatCanvas = useRef<HTMLCanvasElement | null>(null)
   const ghost = useRef<HTMLCanvasElement | null>(null)
   const corner = useRef(cornerSize)
   const host = useRef<GalleryHost | null>(null)
   const announced = useRef(false)
+  const refining = useRef(0)
   const [shown, setShown] = useState<Renderer | null>(null)
   useExhibit(exhibit)
 
@@ -87,6 +92,11 @@ export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHos
       const active = manager.active
       if (!active?.ready) return
       active.update(dt)
+      // A paused stage has no frames to finish a picture in, so ask for them
+      if (dt === 0 && !active.settled) {
+        cancelAnimationFrame(refining.current)
+        refining.current = requestAnimationFrame(() => stage.redraw())
+      }
       if (announced.current) return
       announced.current = true
       stage.ready()
@@ -97,6 +107,7 @@ export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHos
       const used = active.handleInteraction(translate(input, stage.pointers.current))
       // Only an exhibit that zooms keeps the wheel from scrolling the page
       if (used && input.type === 'wheel') input.event.preventDefault()
+      if (element.current) element.current.style.cursor = active.cursor
       if (!stage.running) stage.redraw()
     }
   })
@@ -120,12 +131,13 @@ export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHos
       const source = canvases[leaving.renderer]
       const context = copy.getContext('2d')
       if (context && source.width) {
-        // A fresh frame, so a WebGL buffer can still be read
-        leaving.update(0)
         copy.width = source.width
         copy.height = source.height
         context.drawImage(source, 0, 0)
-        copy.animate([{ opacity: 1 }, { opacity: 0 }], { duration: FADE_MS, easing: 'ease' })
+        // The copy is let go once it has faded
+        copy.animate([{ opacity: 1 }, { opacity: 0 }], { duration: FADE_MS, easing: 'ease' }).onfinish = () => {
+          copy.width = copy.height = 0
+        }
       }
     }
 
@@ -133,6 +145,7 @@ export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHos
     manager.activate(exhibit.id, host.current).then(active => {
       if (cancelled) return
       active.resize(fit(sizeRef.current, corner.current))
+      if (element.current) element.current.style.cursor = active.cursor
       setShown(active.renderer)
       redraw()
     })
@@ -141,11 +154,18 @@ export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHos
     }
   }, [manager, exhibit, reducedMotion, setPaused, redraw, sizeRef])
 
-  useEffect(() => () => manager.cleanup(), [manager])
+  useEffect(
+    () => () => {
+      cancelAnimationFrame(refining.current)
+      manager.cleanup()
+    },
+    [manager]
+  )
 
   // The placard changed height: the exhibit lays itself out again
   useEffect(() => {
     corner.current = cornerSize
+    if (!sizeRef.current.cssWidth) return
     manager.active?.resize(fit(sizeRef.current, cornerSize))
     redraw()
   }, [cornerSize, manager, redraw, sizeRef])
@@ -180,7 +200,8 @@ export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHos
     const active = manager.active
     if (!active?.ready) return
     const { cssWidth, cssHeight } = sizeRef.current
-    if (!active.handleInteraction({ type: 'key', key: event.key, x: cssWidth / 2, y: cssHeight / 2, pressed: false })) return
+    const { key, shiftKey: shift } = event
+    if (!active.handleInteraction({ type: 'key', key, shift, x: cssWidth / 2, y: cssHeight / 2, pressed: false })) return
     event.preventDefault()
     if (!running) redraw()
   }
@@ -190,7 +211,10 @@ export function ExhibitHost({ manager, exhibit, corner: cornerSize }: ExhibitHos
 
   return (
     <div
-      ref={node => stage.ref(node)}
+      ref={node => {
+        element.current = node
+        stage.ref(node)
+      }}
       id="math-stage"
       className="demo-canvas math-stage"
       role="tabpanel"

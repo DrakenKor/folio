@@ -23,13 +23,15 @@ export type ExhibitEvent =
   | (Located & { type: 'wheel'; deltaY: number; pinch: boolean })
   // Two fingers: scale is the change in their distance since the last event
   | (Located & { type: 'pinch'; scale: number })
-  | (Located & { type: 'key'; key: string })
+  | (Located & { type: 'key'; key: string; shift: boolean })
 
 export interface ExhibitSize {
   // CSS pixels. The backing store is these times `ratio`.
   width: number
   height: number
   ratio: number
+  // Under 768 px the rail is a sheet below the stage and the placard is as wide as it
+  phone: boolean
   // Chrome floats over the stage. These insets are the part the bar, the tabs
   // and the rail leave clear.
   safe: { top: number; right: number; bottom: number; left: number }
@@ -71,8 +73,10 @@ export interface Placard {
   formula: string
   // Two sentences
   text: string
-  // One line about what is on stage right now, or what to do next
+  // One line about what is on stage right now, shown above the placard
   note?: string
+  // What to do with an empty stage, shown in the middle of it
+  prompt?: string
 }
 
 export interface Readout {
@@ -88,9 +92,13 @@ export interface MathVisualization {
   // May change during `initialize` when the preferred renderer is missing
   renderer: Renderer
   readonly ready: boolean
+  // False while the picture on the canvas is still being refined
+  readonly settled: boolean
+  // The pointer to show over the stage
+  readonly cursor: string
 
   initialize(canvas: HTMLCanvasElement, host: GalleryHost): Promise<void>
-  // Advance by `deltaTime` seconds and draw. Zero repaints without advancing.
+  // Advance by `deltaTime` seconds, and draw if anything changed
   update(deltaTime: number): void
   // True when the event was used, so the host can stop the page acting on it
   handleInteraction(event: ExhibitEvent): boolean
