@@ -14,7 +14,7 @@ type Parameters = Record<string, ControlValue>
 type ControlExtras = Partial<Omit<VisualizationControl, 'id' | 'label' | 'type' | 'onChange'>>
 
 const READOUT_MS = 200
-const GAP = 16
+export const GAP = 16
 
 export interface Rect {
   x: number
@@ -31,7 +31,11 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
   abstract readonly name: string
   abstract readonly description: string
   renderer: Renderer = '2d'
+  cursor = 'crosshair'
 
+  // The canvas no longer shows the current state. `update` draws only while
+  // this is set, so an exhibit at rest costs nothing.
+  protected dirty = true
   protected canvas: HTMLCanvasElement | null = null
   protected ctx: CanvasRenderingContext2D | null = null
   protected host: GalleryHost | null = null
@@ -39,6 +43,7 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
     width: 0,
     height: 0,
     ratio: 1,
+    phone: false,
     safe: { top: 0, right: 0, bottom: 0, left: 0 },
     corner: { width: 0, height: 0 }
   }
@@ -60,6 +65,11 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
     return this.initialized
   }
 
+  // False while the picture is still being refined
+  get settled(): boolean {
+    return true
+  }
+
   async initialize(canvas: HTMLCanvasElement, host: GalleryHost): Promise<void> {
     this.canvas = canvas
     this.host = host
@@ -69,6 +79,7 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
     // Taken off stage again before it finished arriving
     if (run !== this.run) return
     this.initialized = true
+    this.dirty = true
     this.emit()
   }
 
@@ -84,6 +95,7 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
 
   resize(size: ExhibitSize): void {
     this.size = size
+    this.dirty = true
     // Insets and panels are placed from the size, so the page re-reads them
     this.emit()
   }
@@ -101,6 +113,7 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
   setParameter(key: string, value: ControlValue): void {
     if (this.parameters[key] === value) return
     this.parameters = { ...this.parameters, [key]: value }
+    this.dirty = true
     this.onParameterChange(key as keyof P & string)
     this.emit()
   }
@@ -111,6 +124,7 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
 
   reset(): void {
     this.parameters = { ...this.defaults }
+    this.dirty = true
     this.onReset()
     this.emit()
   }
@@ -144,7 +158,7 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
 
   protected onParameterChange(_key: keyof P & string): void {}
 
-  protected onReset(): void {}
+  protected abstract onReset(): void
 
   // Start a 2D frame in CSS pixels on a cleared canvas
   protected begin(): CanvasRenderingContext2D | null {
@@ -199,6 +213,11 @@ export abstract class BaseMathVisualization<P extends Parameters = Parameters> i
     type: 'select' | 'segmented' = 'select'
   ): VisualizationControl {
     return { id, label, type, value: this.parameters[id], options, onChange: value => this.setParameter(id, value) }
+  }
+
+  // Every exhibit ends its rail with this. The R key does the same.
+  protected resetButton(): VisualizationControl {
+    return this.button('reset', 'Reset', () => this.reset())
   }
 
   protected button(id: string, label: string, run: () => void, extras: ControlExtras = {}): VisualizationControl {

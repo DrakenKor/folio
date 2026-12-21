@@ -29,21 +29,34 @@ export const mulberry32 = (seed: number) => {
   }
 }
 
+// The colour `t` of the way from one to the other
+export const mix = (from: string, to: string, t: number) => {
+  const a = rgb(from)
+  const b = rgb(to)
+  return `rgb(${a.map((channel, i) => Math.round(channel + (b[i] - channel) * t)).join(', ')})`
+}
+
 export const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 
-const RAIL = 368
-const GUTTER = 24
-const TOP = 108
-const WIDE = 1080
+export const easeInOut = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2)
+export const easeOut = (t: number) => 1 - Math.pow(1 - t, 3)
+
+// Where the chrome sits over the stage, in CSS pixels: the bar and the tabs
+// along the top, the rail down the right
+export const TOP = 116
+export const RAIL = 368
+export const GUTTER = 24
+export const PHONE_GUTTER = 16
 // Room for the shell's "Paused. Play" pill, which sits at the bottom centre
-const PILL = 56
+export const PILL = 56
+const WIDE = 1080
 
 /**
  * Where an inset sits over the stage, in CSS pixels: beside the rail at the
  * bottom on a wide stage, under the tabs on a narrow one.
  */
-export function insetSlot(stageWidth: number, stageHeight: number, width: number, height: number) {
-  if (stageWidth >= WIDE) return { x: stageWidth - RAIL - width, y: stageHeight - GUTTER - PILL - height, width, height }
-  const scale = Math.min(1, (stageWidth * 0.4) / width)
-  return { x: stageWidth < 768 ? 16 : GUTTER, y: TOP, width: width * scale, height: height * scale }
+export function insetSlot(stage: { width: number; height: number; phone: boolean }, width: number, height: number) {
+  if (stage.width >= WIDE) return { x: stage.width - RAIL - width, y: stage.height - GUTTER - PILL - height, width, height }
+  const scale = Math.min(1, (stage.width * 0.42) / width)
+  return { x: stage.phone ? PHONE_GUTTER : GUTTER, y: TOP, width: width * scale, height: height * scale }
 }
