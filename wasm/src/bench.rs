@@ -64,3 +64,17 @@ pub fn nbody(positions: &mut [f64], velocities: &mut [f64], masses: &[f64], step
         }
     }
 }
+
+// One round of the sieve: crosses out the multiples of p, from p squared up.
+// The benchmark page records the sieve with it, round by round.
+#[wasm_bindgen]
+pub fn sieve_strike(composite: &mut [u8], p: usize) {
+    if p < 2 {
+        return;
+    }
+    let mut i = p * p;
+    while i < composite.len() {
+        composite[i] = 1;
+        i += p;
+    }
+}

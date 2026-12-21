@@ -1,50 +1,64 @@
 /* WASM benchmark: every selector is prefixed wasm- */
 
-/* ── Pinned race ── */
+/* ── Pinned visual ── */
 
-.wasm-lanes {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-content: center;
-  gap: 12px var(--demo-gutter);
+.wasm-visual {
+  position: relative;
   height: 100%;
-  padding: 16px var(--demo-gutter);
   container-type: size;
 }
 
-.wasm-lanes-title,
-.wasm-lanes-note,
-.wasm-pic-output,
-.wasm-lanes[data-single='true'] .wasm-lane {
-  grid-column: 1 / -1;
+/* The heading starts level with the column's own */
+.wasm-head {
+  position: relative;
+  padding: 48px var(--demo-gutter) 0;
 }
 
-.wasm-lanes-title {
+.wasm-head h2,
+.wasm-head p {
   margin: 0;
+}
+
+.wasm-head h2 {
   color: var(--demo-white);
-  font-size: clamp(18px, 2vw, 28px);
+  font-size: 28px;
   font-weight: 500;
   line-height: 1.2;
 }
 
-.wasm-lanes-title span,
-.wasm-lanes-note {
+.wasm-head h2 span {
+  display: inline-block;
   color: var(--demo-dim);
 }
 
-.wasm-lanes-note {
-  margin: 0;
-  font-size: 13px;
+.wasm-head p {
+  margin-top: 2px;
+  font-size: 18px;
+  line-height: 28px;
 }
 
-.wasm-verdict {
-  font-size: clamp(14px, 2.5cqw, 21px);
-  color: var(--demo-text);
+.wasm-head p[data-resting='true'] {
+  color: var(--demo-dim);
+}
+
+.wasm-head button {
+  position: absolute;
+  right: var(--demo-gutter);
+  bottom: -10px;
+  color: var(--demo-dim);
+}
+
+/* --lane is the side of a picture: as wide as two lanes allow, as tall as the rest leaves room for */
+.wasm-lanes {
+  --lane: min((100cqw - 3 * var(--demo-gutter)) / 2, 100cqh - 404px);
+
+  display: grid;
+  grid-template-columns: repeat(2, var(--lane));
+  gap: 8px var(--demo-gutter);
+  padding: 16px var(--demo-gutter) 0;
 }
 
 .wasm-lane {
-  display: grid;
-  gap: 6px;
   min-width: 0;
   color: var(--signal-interpreted);
 }
@@ -57,146 +71,308 @@
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  min-height: 26px;
-  font-size: clamp(13px, 2.3cqw, 20px);
+  height: 28px;
+  font-size: 15px;
 }
 
-.wasm-lane-text {
+.wasm-lane-value {
   color: var(--demo-white);
 }
 
 .wasm-lane-track {
-  height: 1px;
+  height: 2px;
   background: var(--demo-line);
 }
 
 .wasm-lane-track > div {
-  width: 0;
   height: 100%;
   background: currentColor;
+  transform: scaleX(0);
+  transform-origin: left;
 }
 
-.wasm-pic {
-  height: clamp(0px, 100cqh - 242px, 50cqw);
-}
-
-.wasm-pic-output {
-  height: clamp(0px, 100cqh - 260px, 100cqw);
-}
-
-.wasm-pic canvas {
+.wasm-lane canvas {
   display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
+  width: var(--lane);
+  height: var(--lane);
+  margin: 12px 0;
 }
 
+/* One bar per sample, from zero */
 .wasm-samples {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(30, minmax(0, 1fr));
+  column-gap: 2px;
   align-items: end;
-  height: clamp(24px, 8cqh, 64px);
+  height: 40px;
   border-bottom: 1px solid var(--demo-line);
 }
 
 .wasm-samples span {
+  width: min(100%, 8px);
   min-height: 1px;
   background: currentColor;
-  background-clip: content-box;
-  padding-right: 2px;
-  opacity: 0.72;
+  opacity: 0.6;
 }
 
 .wasm-samples span:hover {
   opacity: 1;
 }
 
-/* ── Column ── */
-
-.wasm-status,
-.wasm-note,
-.wasm-mean {
-  margin: 0 0 16px;
+.wasm-caption {
+  grid-column: 1 / -1;
+  width: max(100%, 100cqw - 2 * var(--demo-gutter));
+  margin: 0;
+  color: var(--demo-dim);
+  font-size: 12px;
+  line-height: 18px;
 }
 
-.wasm-note {
-  color: var(--demo-dim);
+.wasm-strong {
+  color: var(--demo-white);
+}
+
+/* Narrow and tall: one lane above the other */
+@container (max-width: 480px) and (min-height: 640px) {
+  .wasm-lanes {
+    --lane: min(100cqw - 2 * var(--demo-gutter), (100cqh - 500px) / 2);
+
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Where height is short, the sample strips give way to the pictures */
+@container (max-height: 680px) or ((max-width: 480px) and (min-height: 640px)) {
+  .wasm-lanes .wasm-samples,
+  .wasm-lanes .wasm-caption-samples {
+    display: none;
+  }
+}
+
+@container (max-height: 680px) {
+  .wasm-lanes {
+    --lane: min((100cqw - 3 * var(--demo-gutter)) / 2, 100cqh - 356px);
+  }
+}
+
+@container (max-height: 460px) {
+  .wasm-head {
+    padding-top: 16px;
+  }
+
+  .wasm-lanes {
+    --lane: min((100cqw - 3 * var(--demo-gutter)) / 2, 100cqh - 172px);
+  }
+
+  .wasm-lanes .wasm-caption,
+  .wasm-visual .demo-ledger {
+    display: none;
+  }
+}
+
+/* ── Sweep ── */
+
+.wasm-sweep {
+  padding: 24px var(--demo-gutter) 0;
+}
+
+.wasm-sweep figure {
+  height: min(100cqh - 220px, 62cqw);
+  margin: 0 0 12px;
+}
+
+.wasm-sweep svg {
+  display: block;
+  touch-action: pan-y;
+}
+
+.wasm-sweep text {
+  fill: var(--demo-dim);
+  font-size: 12px;
+}
+
+.wasm-sweep g[data-measured] text,
+.wasm-sweep .wasm-sweep-ratio {
+  fill: var(--demo-white);
+}
+
+.wasm-grid {
+  stroke: rgba(255, 255, 255, 0.07);
+}
+
+.wasm-axis {
+  stroke: rgba(255, 255, 255, 0.3);
+}
+
+.wasm-cursor {
+  stroke: rgba(255, 255, 255, 0.5);
+}
+
+.wasm-sweep [data-side] {
+  color: var(--signal-interpreted);
+}
+
+.wasm-sweep [data-side='rust'] {
+  color: var(--signal-compiled);
+}
+
+.wasm-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+.wasm-spread {
+  stroke: currentColor;
+  stroke-width: 2;
+  opacity: 0.6;
+}
+
+.wasm-dot {
+  fill: currentColor;
+  stroke: var(--demo-black);
+  stroke-width: 1;
+}
+
+.wasm-sweep text.wasm-line-label {
+  fill: currentColor;
   font-size: 13px;
 }
 
-.wasm-status-failed p {
-  margin: 0 0 8px;
+.wasm-cross {
+  fill: none;
+  stroke: var(--demo-white);
+}
+
+/* ── Column ── */
+
+.demo-scroll-column .wasm-controls {
+  display: grid;
+  margin: 8px 0 12px;
+}
+
+.wasm-run {
+  min-width: 12.5ch;
+}
+
+.demo-scroll-column .wasm-notice {
+  min-height: 20px;
+  margin: 4px 0 0;
+  color: var(--demo-dim);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.demo-scroll-column > h2:not(:first-of-type) {
+  margin-top: 56px;
+}
+
+.wasm-failed p {
   overflow-wrap: anywhere;
 }
 
-.wasm-controls {
-  display: grid;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.wasm-fixed {
-  margin: 0;
-}
-
-/* ── Result rows and bars ── */
+/* ── Result rows ── */
 
 .wasm-rows {
   margin: 0 0 16px;
   padding: 0;
   list-style: none;
+  border-bottom: 1px solid var(--demo-line);
 }
 
 .wasm-row {
-  padding: 8px 0 14px;
+  position: relative;
   border-top: 1px solid var(--demo-line);
 }
 
-.wasm-row[data-selected='true'] .wasm-row-name {
-  text-decoration: underline;
-  text-underline-offset: 4px;
-}
-
-.wasm-row-head {
+.wasm-row-select {
   display: grid;
   grid-template-columns: 1fr auto;
-  align-items: baseline;
   column-gap: 12px;
   width: 100%;
-  min-height: 44px;
-  padding: 0;
+  padding: 10px 0;
   color: var(--demo-white);
   font: inherit;
+  line-height: 22px;
   text-align: left;
-  background: none;
-  border: 0;
   cursor: pointer;
 }
 
-.wasm-row-head:disabled {
-  cursor: default;
+.wasm-row-name {
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 5px;
+  transition: text-decoration-color var(--dur-quick) ease;
+}
+
+.wasm-row-select:hover .wasm-row-name {
+  text-decoration-color: var(--demo-dim);
+}
+
+.wasm-row[data-selected='true'] .wasm-row-name {
+  text-decoration-color: currentColor;
+}
+
+.wasm-row-verdict[data-waiting] {
+  color: var(--demo-dim);
 }
 
 .wasm-row-size {
-  grid-column: 1;
-  grid-row: 2;
+  grid-column: 1 / -1;
   color: var(--demo-dim);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.wasm-row-size::first-letter {
+  text-transform: uppercase;
+}
+
+/* The row's own Run: level with the name until there is a verdict, then under it */
+.wasm-row-run {
+  position: absolute;
+  top: -1px;
+  right: 0;
+  font-size: 13px;
+}
+
+.wasm-row[data-run] .wasm-row-run {
+  top: 20px;
   font-size: 12px;
 }
 
-.wasm-row-verdict {
-  text-align: right;
+.wasm-row-run button {
+  color: var(--demo-dim);
+}
+
+.wasm-row-run button:hover {
+  color: var(--demo-white);
+}
+
+.wasm-bars {
+  position: relative;
+  padding: 0 0 14px;
+  font-size: 13px;
+  pointer-events: none;
 }
 
 .wasm-bar {
   display: grid;
-  grid-template-columns: 11ch minmax(0, 1fr) 9ch;
+  grid-template-columns: 10ch minmax(0, 1fr) 9ch;
   align-items: center;
-  column-gap: 10px;
-  min-height: 24px;
+  column-gap: 12px;
+  height: 22px;
+  color: var(--signal-interpreted);
+  pointer-events: auto;
+}
+
+.wasm-bar[data-side='rust'] {
+  color: var(--signal-compiled);
 }
 
 .wasm-bar-name {
-  color: var(--demo-text);
+  color: var(--demo-dim);
 }
 
 .wasm-bar-ms {
@@ -204,191 +380,182 @@
   text-align: right;
 }
 
+/* The left edge is zero, shared by the pair */
 .wasm-bar-track {
   position: relative;
-  height: 14px;
-  background: rgba(255, 255, 255, 0.04);
+  align-self: stretch;
+  border-left: 1px solid rgba(255, 255, 255, 0.3);
+}
+
+.wasm-bar-fill,
+.wasm-bar-range {
+  position: absolute;
+  top: 7px;
+  height: 8px;
+  background: currentColor;
 }
 
 .wasm-bar-fill {
-  position: absolute;
-  top: 0;
-  bottom: 0;
   left: 0;
-  transition: width var(--dur-quick) linear;
 }
 
-.wasm-bar[data-side='rust'] .wasm-bar-fill {
-  background: var(--signal-compiled);
+.wasm-bar-range {
+  opacity: 0.4;
 }
 
-.wasm-bar[data-side='js'] .wasm-bar-fill {
-  background: var(--signal-interpreted);
-}
-
-.wasm-whisker {
+.wasm-bar-median {
   position: absolute;
-  top: 50%;
-  height: 2px;
-  margin-top: -1px;
-  background: var(--demo-white);
-  box-shadow: 0 0 0 1px var(--demo-black);
-}
-
-.wasm-whisker::before,
-.wasm-whisker::after {
-  position: absolute;
-  top: -4px;
+  top: 4px;
   width: 2px;
-  height: 10px;
-  content: '';
+  height: 14px;
+  margin-left: -1px;
   background: var(--demo-white);
   box-shadow: 0 0 0 1px var(--demo-black);
 }
 
-.wasm-whisker::before {
-  left: 0;
+.demo-scroll-column .wasm-mean {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  margin: 0 0 16px;
+  color: var(--demo-white);
+  line-height: 22px;
 }
 
-.wasm-whisker::after {
-  right: 0;
+.wasm-mean > :last-child {
+  color: var(--demo-dim);
 }
 
-/* ── Table, sweep, ledger ── */
+.wasm-mean > :nth-child(3) {
+  grid-column: 1 / -1;
+  font-size: 12px;
+}
+
+.demo-scroll-column .wasm-key {
+  color: var(--demo-dim);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* ── Table and environment ── */
 
 .wasm-table {
-  margin: 0 0 32px;
-}
-
-.wasm-table summary {
-  min-height: 44px;
-  cursor: pointer;
-}
-
-.wasm-table table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
+  line-height: 18px;
 }
 
 .wasm-table th,
 .wasm-table td {
-  padding: 4px 8px 4px 0;
+  padding: 8px 12px 8px 0;
+  color: var(--demo-text);
+  font-weight: 400;
   text-align: left;
   vertical-align: top;
-  border-top: 1px solid var(--demo-line);
+  border-bottom: 1px solid var(--demo-line);
 }
 
-.wasm-sweep {
-  margin: 0 0 32px;
-}
-
-.wasm-sweep svg {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-
-.wasm-sweep figcaption {
+.wasm-table thead th {
   color: var(--demo-dim);
-  font-size: 12px;
 }
 
-.wasm-grid {
-  stroke: var(--demo-line);
-}
-
-.wasm-axis {
-  fill: var(--demo-dim);
-  font-size: 11px;
-}
-
-.wasm-line {
-  stroke-width: 2;
-}
-
-.wasm-sweep [data-side='rust'] .wasm-line {
-  stroke: var(--signal-compiled);
-}
-
-.wasm-sweep [data-side='js'] .wasm-line {
-  stroke: var(--signal-interpreted);
-}
-
-.wasm-sweep [data-side='rust'] .wasm-dot,
-.wasm-sweep [data-side='rust'] .wasm-line-label {
-  fill: var(--signal-compiled);
-}
-
-.wasm-sweep [data-side='js'] .wasm-dot,
-.wasm-sweep [data-side='js'] .wasm-line-label {
-  fill: var(--signal-interpreted);
-}
-
-.wasm-line-label {
-  font-size: 12px;
-}
-
-.wasm-cross {
-  stroke: var(--demo-white);
-}
-
-.wasm-ledger {
+.wasm-environment {
   display: grid;
-  gap: 4px;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 2ch;
   margin: 0;
+  font-size: 13px;
 }
 
-.wasm-ledger > div {
-  display: flex;
-  gap: 1.5ch;
-}
-
-.wasm-ledger dt {
-  min-width: 17ch;
+.wasm-environment dt {
+  justify-self: start;
+  color: var(--demo-dim);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
-.wasm-ledger dd {
+.wasm-environment dd {
+  min-height: 20px;
   margin: 0;
   color: var(--demo-white);
 }
 
 @media (max-width: 767px) {
-  .wasm-lanes {
-    gap: 4px 12px;
-    padding: 8px var(--demo-gutter);
+  .wasm-head {
+    padding-top: 10px;
   }
 
-  .wasm-lane {
-    gap: 3px;
+  .wasm-head h2 {
+    font-size: 15px;
+    line-height: 20px;
   }
 
-  .wasm-lane-head {
-    min-height: 18px;
+  .wasm-head p {
+    margin: 0;
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  .wasm-head button {
+    bottom: -14px;
     font-size: 12px;
   }
 
-  .wasm-pic {
-    height: clamp(0px, 100cqh - 136px, 50cqw);
+  .wasm-lanes {
+    --lane: min((100cqw - 44px) / 2, 100cqh - 128px);
+
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 12px;
+    padding-top: 4px;
   }
 
-  .wasm-pic-output {
-    height: max(0px, 100cqh - 155px);
+  .wasm-lane-head {
+    height: 20px;
+    font-size: 12px;
   }
 
-  .wasm-lanes-title {
-    font-size: 15px;
+  .wasm-lane canvas {
+    margin: 6px auto;
   }
 
-  .wasm-lanes-note {
+  .wasm-lanes .wasm-samples {
+    display: grid;
+    column-gap: 1px;
+    height: 20px;
+  }
+
+  .wasm-lanes .wasm-caption:not(.wasm-caption-samples) {
+    display: block;
     font-size: 11px;
+    line-height: 15px;
   }
 
-  .wasm-bar {
-    grid-template-columns: 11ch minmax(0, 1fr) 8ch;
-    column-gap: 6px;
+  @container (max-height: 320px) {
+    .wasm-lanes .wasm-caption:not(.wasm-caption-samples) {
+      display: none;
+    }
   }
 
+  @container (max-height: 240px) {
+    .wasm-lanes {
+      --lane: calc(100cqh - 100px);
+    }
+
+    .wasm-lanes .wasm-samples {
+      display: none;
+    }
+  }
+
+  .demo-scroll-column .demo-ledger-inline {
+    margin-bottom: 28px;
+  }
+
+  .wasm-sweep {
+    padding-top: 8px;
+  }
+
+  .wasm-sweep figure {
+    height: calc(100cqh - 94px);
+    margin-bottom: 4px;
+  }
 }

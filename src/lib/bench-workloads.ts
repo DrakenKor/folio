@@ -2,10 +2,32 @@
 // export's loop order and semantics and is written the way a careful person
 // would write it: typed arrays, no allocation in inner loops.
 
-import { agree, measure, mulberry32 } from './bench'
+import { agree, measure, mulberry32, timeBatch, timerStep } from './bench'
 import type { Agreement, Side } from './bench'
 import { loadWasm, wasmInfo } from './wasm'
 import type { WasmExports } from './wasm'
+
+export type Engine = 'rust' | 'js'
+
+// What a lane draws: the workload's input until an engine has run, then what that engine made of it.
+export type Picture =
+  // Escape counts of a square image
+  | { kind: 'plane'; width: number; data: Uint8Array | null }
+  // The left-hand matrix and the product, both square
+  | { kind: 'heat'; width: number; input: Float32Array; output: Float32Array | null }
+  // The numbers from 0 up: which strike first crossed each one out, 0 for never, and the strike each prime starts at
+  | { kind: 'spiral'; order: Uint16Array | null; rounds: { prime: number; from: number }[]; strikes: number }
+  // x, y pairs for every body, one frame per step with the start first
+  | { kind: 'bodies'; count: number; frames: Float32Array }
+  // The array after each sorted block, with the input first
+  | { kind: 'bars'; count: number; frames: Float32Array; touched: Uint16Array }
+  // One dot per ten-thousandth of the calls
+  | { kind: 'dots' }
+  // One character per cell, and the engine's word count up to each
+  | { kind: 'text'; input: string[]; output: string[] | null; counts: number[] | null }
+
+// One engine's run as the visible race plays it, and how long the engine takes over the whole job.
+export interface Recording { picture: Picture; ms: number }
 
 export interface Workload {
   id: string
@@ -13,30 +35,26 @@ export interface Workload {
   defaultSize: number
   minSize: number
   maxSize: number
-  entranceSize: number
   sizeLabel: (size: number) => string
   group: 'main' | 'small' | 'crypto'
   build: (size: number, wasm: WasmExports | null) => {
     sides: Side<any, any>[]
     agree: (a: any, b: any) => Agreement
-    preview: (output: any) => unknown
   }
-  race?: (size: number, side: 'rust' | 'js', wasm: WasmExports | null) => RaceLane
+  // The input, drawn before any run
+  picture?: (size: number) => Picture
+  // One untimed run by one engine, kept step by step where the job has steps
+  record?: (size: number, side: Engine, wasm: WasmExports | null) => Picture
 }
 
-// One engine's visible, untimed run, cut into small units. The host owns scheduling.
-export interface RaceLane {
-  units: number
-  step(index: number): void
-  snapshot(from: number, to: number): unknown
-}
+// Exports only this benchmark calls
+type BenchExports = WasmExports & { sieve_strike(composite: Uint8Array, p: number): void }
 
 const fmt = (n: number) => n.toLocaleString('en-US')
-const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0))
 
-function need(wasm: WasmExports | null): WasmExports {
+function need(wasm: WasmExports | null): BenchExports {
   if (!wasm) throw new Error('The WebAssembly module is not available')
-  return wasm
+  return wasm as BenchExports
 }
 
 function seededFloats(n: number, seed: number, lo: number, hi: number): Float64Array {
@@ -46,21 +64,15 @@ function seededFloats(n: number, seed: number, lo: number, hi: number): Float64A
   return out
 }
 
-// Picks `count` evenly spaced elements.
-function sampleEven(a: ArrayLike<number>, count: number): Float64Array {
-  const n = Math.min(count, a.length)
-  const out = new Float64Array(n)
-  for (let i = 0; i < n; i++) out[i] = a[Math.floor((i * a.length) / n)]
-  return out
-}
-
-// Nearest-neighbour downsample of a square size x size grid to at most `max` per side.
-function downsample<T extends Uint8Array | Float64Array>(src: T, size: number, max: number): { size: number; data: T } {
-  const step = Math.ceil(size / max)
-  const m = Math.ceil(size / step)
-  const data = new (src.constructor as new (n: number) => T)(m * m)
-  for (let y = 0; y < m; y++) for (let x = 0; x < m; x++) data[y * m + x] = src[y * step * size + x * step]
-  return { size: m, data }
+// Nearest-neighbour sample of a square size x size grid, at most `max` per side.
+function sampleGrid<T extends Uint8Array | Float32Array>(src: ArrayLike<number>, size: number, max: number, Grid: new (n: number) => T): { width: number; data: T } {
+  const width = Math.min(size, max)
+  const data = new Grid(width * width)
+  for (let y = 0; y < width; y++) {
+    const row = Math.floor((y * size) / width) * size
+    for (let x = 0; x < width; x++) data[y * width + x] = src[row + Math.floor((x * size) / width)]
+  }
+  return { width, data }
 }
 
 // ---------------------------------------------------------------------------
@@ -86,14 +98,14 @@ export function mandelbrotRowsJs(width: number, height: number, maxIter: number,
 }
 
 const MANDEL_ITER = 255
+const PLANE_MAX = 768
 
 const mandelbrot: Workload = {
   id: 'mandelbrot',
   label: 'Mandelbrot',
-  defaultSize: 1024,
+  defaultSize: 512,
   minSize: 256,
   maxSize: 2048,
-  entranceSize: 256,
   sizeLabel: n => `${n} x ${n}`,
   group: 'main',
   build(size, wasm) {
@@ -101,23 +113,14 @@ const mandelbrot: Workload = {
     const sides: Side<Uint8Array, Uint8Array>[] = []
     if (wasm) sides.push({ id: 'rust', label: 'Rust', prepare: alloc, run: out => { wasm.mandelbrot(size, size, MANDEL_ITER, out); return out } })
     sides.push({ id: 'js', label: 'JavaScript', prepare: alloc, run: out => { mandelbrotRowsJs(size, size, MANDEL_ITER, 0, size, out); return out } })
-    return {
-      sides,
-      agree: agree.exact,
-      preview: (out: Uint8Array) => {
-        const d = downsample(out, size, 256)
-        return { width: d.size, height: d.size, data: d.data }
-      },
-    }
+    return { sides, agree: agree.exact }
   },
-  race(size, side, wasm) {
+  picture: size => ({ kind: 'plane', width: Math.min(size, PLANE_MAX), data: null }),
+  record(size, side, wasm) {
     const out = new Uint8Array(size * size)
-    const rust = side === 'rust' ? need(wasm) : null
-    return {
-      units: size,
-      step: y => (rust ? rust.mandelbrot_rows(size, size, MANDEL_ITER, y, y + 1, out) : mandelbrotRowsJs(size, size, MANDEL_ITER, y, y + 1, out)),
-      snapshot: (y0, y1) => ({ y0, y1, width: size, rows: out.slice(y0 * size, y1 * size) }),
-    }
+    if (side === 'rust') need(wasm).mandelbrot(size, size, MANDEL_ITER, out)
+    else mandelbrotRowsJs(size, size, MANDEL_ITER, 0, size, out)
+    return { kind: 'plane', ...sampleGrid(out, size, PLANE_MAX, Uint8Array) }
   },
 }
 
@@ -157,12 +160,25 @@ export function nbodyJs(positions: Float64Array, velocities: Float64Array, masse
 const NBODY_STEPS = 50
 const NBODY_DT = 0.01
 
+const DISC = 9
+
+// A seeded disc of bodies, each started at the speed that would hold it in orbit.
 function nbodyInputs(n: number) {
-  return {
-    positions: seededFloats(2 * n, 0xb0d1e5, -10, 10),
-    velocities: seededFloats(2 * n, 0x5eed, -0.5, 0.5),
-    masses: seededFloats(n, 0x3a55, 0.5, 1.5),
+  const rng = mulberry32(0xb0d1e5)
+  const positions = new Float64Array(2 * n)
+  const velocities = new Float64Array(2 * n)
+  const masses = new Float64Array(n)
+  for (let i = 0; i < n; i++) {
+    const r = DISC * Math.sqrt(rng())
+    const angle = 2 * Math.PI * rng()
+    const speed = Math.sqrt(n * r) / DISC
+    positions[2 * i] = r * Math.cos(angle)
+    positions[2 * i + 1] = r * Math.sin(angle)
+    velocities[2 * i] = -speed * Math.sin(angle)
+    velocities[2 * i + 1] = speed * Math.cos(angle)
+    masses[i] = 0.5 + rng()
   }
+  return { positions, velocities, masses }
 }
 
 const nbody: Workload = {
@@ -171,7 +187,6 @@ const nbody: Workload = {
   defaultSize: 1000,
   minSize: 250,
   maxSize: 4000,
-  entranceSize: 250,
   sizeLabel: n => `${fmt(n)} bodies`,
   group: 'main',
   build(size, wasm) {
@@ -180,20 +195,20 @@ const nbody: Workload = {
     const sides: Side<{ p: Float64Array; v: Float64Array }, Float64Array>[] = []
     if (wasm) sides.push({ id: 'rust', label: 'Rust', prepare: fresh, run: ({ p, v }) => { wasm.nbody(p, v, masses, NBODY_STEPS, NBODY_DT); return p } })
     sides.push({ id: 'js', label: 'JavaScript', prepare: fresh, run: ({ p, v }) => { nbodyJs(p, v, masses, NBODY_STEPS, NBODY_DT); return p } })
-    return {
-      sides,
-      agree: agree.relative(1e-9),
-      preview: (p: Float64Array) => ({ positions: p.slice(0, 4000) }),
-    }
+    return { sides, agree: agree.relative(1e-9) }
   },
-  race(size, side, wasm) {
-    const { positions: p, velocities: v, masses } = nbodyInputs(size)
+  picture: size => ({ kind: 'bodies', count: size, frames: Float32Array.from(nbodyInputs(size).positions) }),
+  record(size, side, wasm) {
+    const { positions, velocities, masses } = nbodyInputs(size)
     const rust = side === 'rust' ? need(wasm) : null
-    return {
-      units: NBODY_STEPS,
-      step: () => (rust ? rust.nbody(p, v, masses, 1, NBODY_DT) : nbodyJs(p, v, masses, 1, NBODY_DT)),
-      snapshot: () => ({ positions: p.slice(0, 4000) }),
+    const frames = new Float32Array((NBODY_STEPS + 1) * 2 * size)
+    frames.set(positions)
+    for (let step = 1; step <= NBODY_STEPS; step++) {
+      if (rust) rust.nbody(positions, velocities, masses, 1, NBODY_DT)
+      else nbodyJs(positions, velocities, masses, 1, NBODY_DT)
+      frames.set(positions, step * 2 * size)
     }
+    return { kind: 'bodies', count: size, frames }
   },
 }
 
@@ -212,29 +227,37 @@ export function matrixMultiplyJs(a: Float64Array, b: Float64Array, rowsA: number
   return result
 }
 
+const HEAT_MAX = 384
+
+const leftMatrix = (n: number) => seededFloats(n * n, 0xa11, 0, 1)
+const rightMatrix = (n: number) => seededFloats(n * n, 0xb22, 0, 1)
+
 const matrix: Workload = {
   id: 'matrix',
   label: 'Matrix multiply',
   defaultSize: 384,
   minSize: 64,
   maxSize: 768,
-  entranceSize: 128,
   sizeLabel: n => `${n} x ${n}`,
   group: 'main',
   build(n, wasm) {
-    const a = seededFloats(n * n, 0xa11, 0, 1)
-    const b = seededFloats(n * n, 0xb22, 0, 1)
+    const a = leftMatrix(n)
+    const b = rightMatrix(n)
     const sides: Side<undefined, Float64Array>[] = []
     if (wasm) sides.push({ id: 'rust', label: 'Rust', run: () => wasm.matrix_multiply(a, b, n, n, n) })
     sides.push({ id: 'js', label: 'JavaScript', run: () => matrixMultiplyJs(a, b, n, n, n) })
-    return {
-      sides,
-      agree: agree.relative(1e-9),
-      preview: (c: Float64Array) => {
-        const d = downsample(c, n, 64)
-        return { size: d.size, data: d.data }
-      },
-    }
+    return { sides, agree: agree.relative(1e-9) }
+  },
+  picture(n) {
+    const { width, data } = sampleGrid(leftMatrix(n), n, HEAT_MAX, Float32Array)
+    return { kind: 'heat', width, input: data, output: null }
+  },
+  record(n, side, wasm) {
+    const a = leftMatrix(n)
+    const b = rightMatrix(n)
+    const product = side === 'rust' ? need(wasm).matrix_multiply(a, b, n, n, n) : matrixMultiplyJs(a, b, n, n, n)
+    const { width, data } = sampleGrid(product, n, HEAT_MAX, Float32Array)
+    return { kind: 'heat', width, input: sampleGrid(a, n, HEAT_MAX, Float32Array).data, output: data }
   },
 }
 
@@ -256,44 +279,95 @@ export function sieveJs(limit: number): Uint32Array {
   return primes
 }
 
+// One round of the sieve: crosses out the multiples of p, from p squared up.
+export function sieveStrikeJs(composite: Uint8Array, p: number): void {
+  for (let i = p * p; i < composite.length; i += p) composite[i] = 1
+}
+
+export const SPIRAL = 10_000
+
 const sieve: Workload = {
   id: 'sieve',
   label: 'Prime sieve',
   defaultSize: 10_000_000,
   minSize: 100_000,
   maxSize: 50_000_000,
-  entranceSize: 1_000_000,
   sizeLabel: n => `up to ${fmt(n)}`,
   group: 'main',
   build(limit, wasm) {
     const sides: Side<undefined, Uint32Array>[] = []
     if (wasm) sides.push({ id: 'rust', label: 'Rust', run: () => wasm.prime_sieve(limit) })
     sides.push({ id: 'js', label: 'JavaScript', run: () => sieveJs(limit) })
-    return {
-      sides,
-      agree: agree.exact,
-      preview: (primes: Uint32Array) => {
-        let end = 0
-        while (end < primes.length && primes[end] < 10_000) end++
-        return { count: primes.length, small: primes.slice(0, end) }
-      },
+    return { sides, agree: agree.exact }
+  },
+  picture: () => ({ kind: 'spiral', order: null, rounds: [], strikes: 1 }),
+  // The same sieve over the first 10,000 numbers, one round at a time.
+  record(_limit, side, wasm) {
+    const rust = side === 'rust' ? need(wasm) : null
+    const composite = new Uint8Array(SPIRAL + 1)
+    const order = new Uint16Array(SPIRAL + 1)
+    const rounds: { prime: number; from: number }[] = []
+    let strikes = 0
+    for (let p = 2; p * p <= SPIRAL; p++) {
+      if (composite[p]) continue
+      if (rust) rust.sieve_strike(composite, p)
+      else sieveStrikeJs(composite, p)
+      rounds.push({ prime: p, from: strikes })
+      for (let i = p * p; i <= SPIRAL; i += p) {
+        strikes++
+        if (composite[i] && !order[i]) order[i] = strikes
+      }
     }
+    return { kind: 'spiral', order, rounds, strikes }
   },
 }
 
 // ---------------------------------------------------------------------------
 // Sort
 
+const unsorted = (n: number) => seededFloats(n, 0x5027, 0, 1e6)
+const BARS_MAX = 512
+
 function buildSort(size: number, wasm: WasmExports | null) {
-  const base = seededFloats(size, 0x5027, 0, 1e6)
+  const base = unsorted(size)
   const sides: Side<Float64Array, Float64Array>[] = []
   if (wasm) sides.push({ id: 'rust', label: 'Rust', prepare: () => base.slice(), run: arr => { wasm.sort_array(arr); return arr } })
   sides.push({ id: 'js', label: 'JavaScript', prepare: () => base.slice(), run: arr => arr.sort() })
-  return {
-    sides,
-    agree: agree.exact,
-    preview: (sorted: Float64Array) => ({ before: sampleEven(base, 256), after: sampleEven(sorted, 256) }),
+  return { sides, agree: agree.exact }
+}
+
+function sortPicture(size: number): Picture {
+  const frames = Float32Array.from(unsorted(Math.min(size, BARS_MAX)))
+  return { kind: 'bars', count: frames.length, frames, touched: new Uint16Array(1) }
+}
+
+// The first elements, sorted by the engine in blocks that double: each step merges a little more of
+// the next block into the sorted run before it.
+function recordSort(size: number, side: Engine, wasm: WasmExports | null): Picture {
+  const rust = side === 'rust' ? need(wasm) : null
+  const values = unsorted(Math.min(size, BARS_MAX))
+  const n = values.length
+  const step = n > 128 ? 32 : 4
+  const frames: Float64Array[] = [values.slice()]
+  const touched = [0]
+  for (let block = 8; block < 2 * n; block *= 2) {
+    for (let at = 0; at < n; at += step) {
+      const start = at - (at % block)
+      const spans = block <= step
+        ? Array.from({ length: step / block }, (_, i) => [at + i * block, at + (i + 1) * block])
+        : [[start, start + block / 2 + (at - start + step) / 2]]
+      for (const [from, to] of spans) {
+        const run = values.subarray(Math.min(from, n), Math.min(to, n))
+        if (rust) rust.sort_array(run)
+        else run.sort()
+      }
+      frames.push(values.slice())
+      touched.push(Math.max(touched[touched.length - 1], Math.min(n, at + step)))
+    }
   }
+  const all = new Float32Array(frames.length * n)
+  frames.forEach((frame, i) => all.set(frame, i * n))
+  return { kind: 'bars', count: n, frames: all, touched: Uint16Array.from(touched) }
 }
 
 const sort: Workload = {
@@ -302,10 +376,11 @@ const sort: Workload = {
   defaultSize: 1_000_000,
   minSize: 10_000,
   maxSize: 4_000_000,
-  entranceSize: 100_000,
-  sizeLabel: n => `${fmt(n)} elements`,
+  sizeLabel: n => `${fmt(n)} numbers`,
   group: 'main',
   build: buildSort,
+  picture: sortPicture,
+  record: recordSort,
 }
 
 // ---------------------------------------------------------------------------
@@ -325,12 +400,11 @@ function fibJs(n: number): number {
 
 const tinyCalls: Workload = {
   id: 'tiny-calls',
-  label: 'A million tiny calls',
+  label: 'Tiny calls',
   defaultSize: 1_000_000,
   minSize: 100_000,
   maxSize: 1_000_000,
-  entranceSize: 100_000,
-  sizeLabel: n => `${fmt(n)} calls to fibonacci(10)`,
+  sizeLabel: n => `${fmt(n)} calls`,
   group: 'small',
   build(calls, wasm) {
     const sides: Side<undefined, number>[] = []
@@ -354,30 +428,39 @@ const tinyCalls: Workload = {
         return sum
       },
     })
-    return { sides, agree: agree.exact, preview: (sum: number) => ({ sum }) }
+    return { sides, agree: agree.exact }
   },
+  picture: () => ({ kind: 'dots' }),
+  record: () => ({ kind: 'dots' }),
 }
 
-// A seeded string of about `chars` code points: ASCII words, accented letters,
-// CJK, one astral character and two non-ASCII spaces. Built from escapes.
+// With the spaces below, one character in seven is not ASCII: accented, CJK and astral.
+const WORDS = [
+  'array', 'byte', 'cache', 'café', 'copy', 'début', 'heap', 'loop', 'memory', 'naïve',
+  'résumé', 'rust', 'sort', 'stack', '中文', '文字', '𝑥𝑦', 'pointer', 'élan', 'float',
+]
+
+// A seeded string of `chars` code points. One space in eight is not ASCII.
 function seededText(chars: number): string {
   const rng = mulberry32(0x57a1)
   const units = new Uint16Array(chars * 2)
   let n = 0
-  for (let i = 0; i < chars; i++) {
-    const r = rng()
-    if (r < 0.15) units[n++] = 0x20
-    else if (r < 0.16) units[n++] = 0x3000
-    else if (r < 0.17) units[n++] = 0xa0
-    else if (r < 0.22) units[n++] = 0xe9
-    else if (r < 0.26) units[n++] = 0x4e2d
-    else if (r < 0.28) {
-      units[n++] = 0xd83d
-      units[n++] = 0xde00
-    } else units[n++] = 0x61 + Math.floor(rng() * 26)
+  let points = 0
+  while (points < chars) {
+    const space = rng()
+    const word = WORDS[Math.floor(rng() * WORDS.length)] + (space < 0.06 ? '\u3000' : space < 0.12 ? '\u00a0' : ' ')
+    for (const character of word) {
+      if (points++ === chars) break
+      for (let i = 0; i < character.length; i++) units[n++] = character.charCodeAt(i)
+    }
   }
   return unitsToString(units, n)
 }
+
+// The passage a lane shows: 14 lines of 24 characters.
+const PASSAGE = 24 * 14
+const firstPoints = (s: string) => Array.from(s.slice(0, 2 * PASSAGE)).slice(0, PASSAGE)
+const lastPoints = (s: string) => Array.from(s.slice(-2 * PASSAGE)).slice(-PASSAGE)
 
 function unitsToString(units: Uint16Array, length: number): string {
   const parts: string[] = []
@@ -426,11 +509,10 @@ export function countWordsJs(s: string): number {
 
 const stringsReverse: Workload = {
   id: 'strings-reverse',
-  label: 'Reverse a 1 MB string',
+  label: 'Reverse a string',
   defaultSize: 1_000_000,
   minSize: 100_000,
   maxSize: 2_000_000,
-  entranceSize: 100_000,
   sizeLabel: n => `${fmt(n)} characters`,
   group: 'small',
   build(chars, wasm) {
@@ -438,17 +520,22 @@ const stringsReverse: Workload = {
     const sides: Side<undefined, string>[] = []
     if (wasm) sides.push({ id: 'rust', label: 'Rust', run: () => wasm.reverse_string(text) })
     sides.push({ id: 'js', label: 'JavaScript', run: () => reverseStringJs(text) })
-    return { sides, agree: agree.exact, preview: (s: string) => ({ length: s.length, head: s.slice(0, 40) }) }
+    return { sides, agree: agree.exact }
+  },
+  picture: size => ({ kind: 'text', input: lastPoints(seededText(size)), output: null, counts: null }),
+  record(size, side, wasm) {
+    const text = seededText(size)
+    const reversed = side === 'rust' ? need(wasm).reverse_string(text) : reverseStringJs(text)
+    return { kind: 'text', input: lastPoints(text), output: firstPoints(reversed), counts: null }
   },
 }
 
 const stringsCount: Workload = {
   id: 'strings-count',
-  label: 'Count words in a 1 MB string',
+  label: 'Count words',
   defaultSize: 1_000_000,
   minSize: 100_000,
   maxSize: 2_000_000,
-  entranceSize: 100_000,
   sizeLabel: n => `${fmt(n)} characters`,
   group: 'small',
   build(chars, wasm) {
@@ -456,20 +543,27 @@ const stringsCount: Workload = {
     const sides: Side<undefined, number>[] = []
     if (wasm) sides.push({ id: 'rust', label: 'Rust', run: () => wasm.count_words(text) })
     sides.push({ id: 'js', label: 'JavaScript', run: () => countWordsJs(text) })
-    return { sides, agree: agree.exact, preview: (count: number) => ({ count }) }
+    return { sides, agree: agree.exact }
+  },
+  picture: () => ({ kind: 'text', input: firstPoints(seededText(PASSAGE)), output: null, counts: null }),
+  record(_size, side, wasm) {
+    const passage = firstPoints(seededText(PASSAGE))
+    const count = side === 'rust' ? need(wasm).count_words : countWordsJs
+    return { kind: 'text', input: passage, output: passage, counts: passage.map((_, i) => count(passage.slice(0, i + 1).join(''))) }
   },
 }
 
 const sortSmall: Workload = {
   id: 'sort-small',
-  label: 'Sort 100 numbers',
+  label: 'Small sort',
   defaultSize: 100,
   minSize: 100,
   maxSize: 100,
-  entranceSize: 100,
-  sizeLabel: n => `${n} elements`,
+  sizeLabel: n => `${n} numbers`,
   group: 'small',
-  build: (_size, wasm) => buildSort(100, wasm),
+  build: buildSort,
+  picture: sortPicture,
+  record: recordSort,
 }
 
 // ---------------------------------------------------------------------------
@@ -562,7 +656,6 @@ const sha256: Workload = {
   defaultSize: 1,
   minSize: 1,
   maxSize: 64,
-  entranceSize: 1,
   sizeLabel: n => `${n} MB`,
   group: 'crypto',
   build(megabytes, wasm) {
@@ -580,7 +673,7 @@ const sha256: Workload = {
         run: async () => new Uint8Array(await crypto.subtle.digest('SHA-256', data as BufferSource)),
       })
     }
-    return { sides, agree: agree.exact, preview: (digest: Uint8Array) => ({ digest }) }
+    return { sides, agree: agree.exact }
   },
 }
 
@@ -598,36 +691,17 @@ export function getWorkload(id: string): Workload | undefined {
 
 export type HostMessage =
   | { type: 'status' }
-  | { type: 'run'; id: number; workload: string; size: number }
-  | { type: 'race'; id: number; workload: string; size: number }
+  | { type: 'run'; id: number; workload: string; size: number; samples?: number; record?: boolean }
 
-function transferables(value: unknown): Transferable[] {
-  if (!value || typeof value !== 'object') return []
-  const buffers = new Set<ArrayBufferLike>()
-  for (const v of ArrayBuffer.isView(value) ? [value] : Object.values(value)) {
-    if (ArrayBuffer.isView(v)) buffers.add(v.buffer)
-  }
-  return [...buffers] as Transferable[]
-}
-
-// Gives each lane equal CPU time per turn (sliceMs), not equal work, so progress shows speed.
-export async function runRace(
-  lanes: { side: string; lane: RaceLane }[],
-  onProgress: (side: string, fraction: number, chunk: unknown) => void,
-  now: () => number = () => performance.now(),
-  sliceMs = 8,
-): Promise<void> {
-  const done = lanes.map(() => 0)
-  while (lanes.some((l, i) => done[i] < l.lane.units)) {
-    lanes.forEach(({ side, lane }, i) => {
-      if (done[i] >= lane.units) return
-      const from = done[i]
-      const start = now()
-      do lane.step(done[i]++)
-      while (done[i] < lane.units && now() - start < sliceMs)
-      onProgress(side, done[i] / lane.units, lane.snapshot(from, done[i]))
-    })
-    await tick()
+// Milliseconds one whole run takes, after a short warm-up. Sets the pace of the visible race.
+async function paceOf(side: Side<unknown, unknown>): Promise<number> {
+  const now = () => performance.now()
+  let warm = false
+  for (let n = 1; ; ) {
+    const span = await timeBatch(side, n, now)
+    if (span >= 100 || (span >= 25 && warm)) return span / n
+    if (span >= 25) warm = true
+    else n *= 2
   }
 }
 
@@ -645,7 +719,7 @@ export function createBenchHost(post: (message: unknown, transfer?: Transferable
     async handle(msg: HostMessage): Promise<void> {
       const { wasm, error } = await ready
       if (msg.type === 'status') {
-        post({ type: 'status', wasm: wasm !== null, error, info: wasmInfo() })
+        post({ type: 'status', wasm: wasm !== null, error, info: wasmInfo(), timerMs: timerStep() })
         return
       }
       cancelled = false
@@ -653,26 +727,24 @@ export function createBenchHost(post: (message: unknown, transfer?: Transferable
         const w = getWorkload(msg.workload)
         if (!w) throw new Error(`Unknown workload: ${msg.workload}`)
         const size = Math.min(w.maxSize, Math.max(w.minSize, Math.round(msg.size)))
+        const built = w.build(size, wasm)
 
-        if (msg.type === 'race') {
-          if (!w.race) throw new Error(`${w.label} has no race`)
-          const lanes: ('rust' | 'js')[] = wasm ? ['rust', 'js'] : ['js']
-          await runRace(
-            lanes.map(side => ({ side, lane: w.race!(size, side, wasm) })),
-            (side, fraction, chunk) => post({ type: 'progress', id: msg.id, side, fraction, chunk }, transferables(chunk)),
-          )
-          post({ type: 'result', id: msg.id, result: null })
-          return
+        if (msg.record && w.record) {
+          const lanes: Record<string, Recording> = {}
+          for (const side of built.sides) {
+            lanes[side.id] = { picture: w.record(size, side.id as Engine, wasm), ms: await paceOf(side) }
+          }
+          const buffers = Object.values(lanes).flatMap(lane => Object.values(lane.picture).filter(v => ArrayBuffer.isView(v)).map(v => v.buffer))
+          post({ type: 'recording', id: msg.id, lanes }, buffers as Transferable[])
         }
 
-        const built = w.build(size, wasm)
-        const { output, ...result } = await measure(built.sides, {
+        const result = await measure(built.sides, {
           agree: built.agree,
+          samples: msg.samples,
           onSample: (side, ms, index) => post({ type: 'sample', id: msg.id, side, ms, index }),
           shouldCancel: () => cancelled,
         })
-        const preview = built.preview(output)
-        post({ type: 'result', id: msg.id, result: { ...result, workload: w.id, size, preview } }, transferables(preview))
+        post({ type: 'result', id: msg.id, result: { ...result, workload: w.id, size } })
       } catch (e) {
         post({ type: 'error', id: msg.id, message: e instanceof Error ? e.message : String(e) })
       }

@@ -1,140 +1,125 @@
 'use client'
 
-import { Ref, useEffect, useImperativeHandle, useRef } from 'react'
-import { Button } from '../controls'
-import type { Workload } from '@/lib/bench-workloads'
-import type { WorkloadResult } from '@/lib/bench'
-import { ms, verdictText } from './format'
-import { SAMPLES, type Live } from './ResultBars'
-import { drawBodies, drawMandelbrot, drawPreview, parseColor, type MandelChunk, type Rgb } from './drawing'
+import { useEffect, useRef } from 'react'
+import type { Picture, Workload } from '@/lib/bench-workloads'
+import { createPainter, parseColor, type Painter, type Rgb } from './drawing'
+import { SAMPLES, SIDES, median, ms, type Live, type Run } from './format'
 
-export interface LanesHandle {
-  reset(): void
-  // fraction 0..1 and the text beside the bar; chunk is a race chunk to draw, when there is one
-  progress(workloadId: string, side: string, fraction: number, label: string, chunk?: unknown): void
+const TINT: Record<string, { token: string; fallback: Rgb }> = {
+  rust: { token: '--signal-compiled', fallback: [94, 234, 212] },
+  js: { token: '--signal-interpreted', fallback: [250, 204, 21] },
+}
+
+interface LaneProps {
+  side: string
+  name: string
+  picture: Picture
+  // 0 for the untouched input, 1 for the finished picture
+  rest: 0 | 1
+  race?: { startedAt: number; duration: number; ms: number }
+  value: string
+  samples: number[]
+  peak: number
+  alt: string
+}
+
+function Lane({ side, name, picture, rest, race, value, samples, peak, alt }: LaneProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const barRef = useRef<HTMLDivElement | null>(null)
+  const clockRef = useRef<HTMLSpanElement | null>(null)
+  const painterRef = useRef<Painter | null>(null)
+  const startedAt = race?.startedAt
+  const duration = race?.duration ?? 0
+  const total = race?.ms ?? 0
+
+  useEffect(() => {
+    const canvas = canvasRef.current!
+    const painter = (painterRef.current ??= createPainter(canvas))
+    const tint = parseColor(getComputedStyle(canvas).getPropertyValue(TINT[side].token), TINT[side].fallback)
+    let frame = 0
+    const draw = () => {
+      const t = startedAt === undefined ? rest : Math.min(1, Math.max(0, (performance.now() - startedAt) / duration))
+      painter.paint(picture, t, tint)
+      if (barRef.current) barRef.current.style.transform = `scaleX(${t})`
+      if (startedAt === undefined) return
+      // A frame can land after the race ends and its clock unmounts, before this effect is cleaned up
+      const clock = clockRef.current
+      if (!clock) return
+      clock.textContent = ms(total * t, total)
+      if (t < 1) frame = requestAnimationFrame(draw)
+    }
+    const observer = new ResizeObserver(() => {
+      painter.resize(Math.max(1, Math.round(canvas.clientWidth * Math.min(2, devicePixelRatio))))
+      cancelAnimationFrame(frame)
+      draw()
+    })
+    observer.observe(canvas)
+    return () => {
+      observer.disconnect()
+      cancelAnimationFrame(frame)
+    }
+  }, [side, picture, rest, startedAt, duration, total])
+
+  return (
+    <div className="wasm-lane" data-side={side}>
+      <div className="wasm-lane-head">
+        <span>{name}</span>
+        <span className="wasm-lane-value">{race ? <span ref={clockRef} key="clock" /> : value}</span>
+      </div>
+      <div className="wasm-lane-track" aria-hidden="true">
+        <div ref={barRef} />
+      </div>
+      <canvas ref={canvasRef} role="img" aria-label={alt} />
+      <div className="wasm-samples" aria-hidden="true">
+        {samples.map((sample, i) => (
+          <span key={i} title={`${name}, sample ${i + 1}: ${ms(sample)}`} style={{ height: `${(100 * sample) / peak}%` }} />
+        ))}
+      </div>
+    </div>
+  )
 }
 
 interface Props {
-  ref: Ref<LanesHandle>
   workload: Workload
-  // The size the shown result was measured at, or the slider's size before any result exists
-  size: number
-  result?: WorkloadResult
-  // null until the module status is known
+  // The workload's input, shown until an engine has run
+  input: Picture
+  run?: Run
+  live?: Live
   wasm: boolean | null
-  live: Live | null
-  onRun?: () => void
+  // What the picture shows, read out with each lane's name
+  caption: string
 }
 
-interface LaneNodes { bar: HTMLElement | null; text: HTMLElement | null; canvas: HTMLCanvasElement | null }
-
-const FALLBACK: Record<string, Rgb> = { rust: [94, 234, 212], js: [250, 204, 21] }
-const TOKEN: Record<string, string> = { rust: '--signal-compiled', js: '--signal-interpreted' }
-const NAME: Record<string, string> = { rust: 'Rust', js: 'JavaScript' }
-
-export function RaceLanes({ ref, workload, size, result, wasm, live, onRun }: Props) {
-  const nodes = useRef<Record<string, LaneNodes>>({ rust: { bar: null, text: null, canvas: null }, js: { bar: null, text: null, canvas: null } })
-  const root = useRef<HTMLDivElement | null>(null)
-  const racing = !!workload.race
-  const sides = wasm === false || (result && !result.stats.rust) ? ['js'] : ['rust', 'js']
-  const samples = (side: string) => result?.stats[side]?.samples ?? live?.samples[side] ?? []
-  const peak = Math.max(0, ...sides.flatMap(samples))
-  const picture = workload.group === 'main' || workload.id === 'sort-small'
-
-  const tint = (side: string): Rgb => {
-    const el = root.current
-    if (!el || !racing) return [209, 209, 209]
-    return parseColor(getComputedStyle(el).getPropertyValue(TOKEN[side]), FALLBACK[side])
-  }
-
-  const canvasFor = (side: string) => nodes.current[racing ? side : 'js'].canvas?.getContext('2d') ?? null
-
-  useImperativeHandle(ref, () => ({
-    reset() {
-      for (const lane of Object.values(nodes.current)) {
-        if (lane.bar) lane.bar.style.width = '0%'
-        if (lane.text) lane.text.textContent = ''
-        const ctx = lane.canvas?.getContext('2d')
-        if (ctx) ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
-      }
-    },
-    progress(workloadId, side, fraction, label, chunk) {
-      const lane = nodes.current[side]
-      if (lane.bar) lane.bar.style.width = `${Math.round(fraction * 100)}%`
-      if (lane.text) lane.text.textContent = label
-      const ctx = chunk ? canvasFor(side) : null
-      if (!ctx) return
-      if (workloadId === 'mandelbrot') drawMandelbrot(ctx, chunk as MandelChunk, tint(side))
-      else if (workloadId === 'nbody') drawBodies(ctx, (chunk as { positions: Float64Array }).positions, tint(side))
-    },
-  }))
-
-  // The finished picture: the output both engines agreed on, or the JavaScript one if they did not.
-  useEffect(() => {
-    if (!result) return
-    for (const side of sides) {
-      const lane = nodes.current[side]
-      if (lane.bar) lane.bar.style.width = '100%'
-      if (lane.text) lane.text.textContent = ms(result.stats[side]?.median)
-      const ctx = racing ? canvasFor(side) : null
-      if (ctx && (side === 'js' || result.valid)) drawPreview(ctx, result.preview, tint(side))
-    }
-    if (!racing) {
-      const ctx = canvasFor('js')
-      if (ctx) drawPreview(ctx, result.preview, [209, 209, 209])
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [result])
-
-  const alt = (side: string) =>
-    racing
-      ? `${NAME[side]} output for ${workload.label}, ${workload.sizeLabel(size)}, drawn as it is computed`
-      : `Output of ${workload.label}, ${workload.sizeLabel(size)}`
+export function RaceLanes({ workload: w, input, run, live, wasm, caption }: Props) {
+  const sides = SIDES.filter(side => side.id === 'js' || (wasm !== false && (live || !run || run.result.stats.rust)))
+  const lanes = live ? live.lanes : run?.lanes
+  const samplesOf = (side: string) => (live ? live.samples[side] : run?.result.stats[side]?.samples) ?? []
+  const peak = Math.max(...sides.flatMap(side => samplesOf(side.id)))
+  const slowest = lanes ? Math.max(...Object.values(lanes).map(lane => lane.ms)) : 0
 
   return (
-    <div className="wasm-lanes" ref={root} data-single={sides.length === 1}>
-      <h2 className="wasm-lanes-title">
-        {workload.label} <span>{workload.sizeLabel(size)}</span>
-      </h2>
-      {!result && !live && (
-        <div className="wasm-lanes-note">
-          <Button disabled={!onRun} onClick={onRun}>Run {workload.label}</Button>
-        </div>
-      )}
-      {(result || live) && <p className="wasm-lanes-note wasm-verdict" data-signal={result && !result.valid ? 'change' : undefined}>
-        {result ? verdictText(result) : racing ? 'Race and timing run separately.' : 'Measuring…'}
-      </p>}
-      {(result || live) && sides.map(side => (
-        <div className="wasm-lane" key={side} data-side={side}>
-          <div className="wasm-lane-head">
-            <span>{NAME[side]}</span>
-            <span ref={node => { nodes.current[side].text = node }} className="wasm-lane-text" />
-          </div>
-          <div className="wasm-lane-track" aria-hidden="true">
-            <div ref={node => { nodes.current[side].bar = node }} />
-          </div>
-          {racing && (
-            <div className="wasm-pic">
-              <canvas ref={node => { nodes.current[side].canvas = node }} role="img" aria-label={alt(side)} />
-            </div>
-          )}
-          <div className="wasm-samples" aria-hidden="true">
-            {samples(side).map((value, i) => (
-              <span key={i} title={`${NAME[side]}, sample ${i + 1}, ${ms(value)}`} style={{ width: `${100 / SAMPLES}%`, height: `${100 * value / peak}%` }} />
-            ))}
-          </div>
-        </div>
-      ))}
-      {(result || live) && (
-        <p className="wasm-lanes-note">
-          {result ? `Median of ${SAMPLES} samples. Lower is faster.` : `Collecting ${SAMPLES} samples per engine.`}
-        </p>
-      )}
-      {result && !racing && picture && (
-        <div className="wasm-pic wasm-pic-output">
-          <canvas ref={node => { nodes.current.js.canvas = node }} role="img" aria-label={alt('js')} />
-        </div>
-      )}
+    <div className="wasm-lanes">
+      {sides.map(({ id, name }) => {
+        const lane = lanes?.[id]
+        const samples = samplesOf(id)
+        const value = live ? median(samples) ?? lane?.ms : run?.result.stats[id]?.median
+        return (
+          <Lane
+            key={id}
+            side={id}
+            name={name}
+            picture={lane?.picture ?? input}
+            rest={lane ? 1 : 0}
+            race={live?.race && lane && slowest > 0 ? { startedAt: live.race.startedAt, duration: lane.ms * live.race.slowdown, ms: lane.ms } : undefined}
+            value={value ? ms(value) : ''}
+            samples={samples}
+            peak={peak}
+            alt={`${name}, ${w.label}. ${lane ? caption : `Before the run. ${caption}`}`}
+          />
+        )
+      })}
+      <p className="wasm-caption">{caption}</p>
+      {run && !live && <p className="wasm-caption wasm-caption-samples">Each bar is one of {SAMPLES} samples. Shorter is faster.</p>}
     </div>
   )
 }

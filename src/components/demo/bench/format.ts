@@ -1,22 +1,44 @@
-import type { WorkloadResult } from '@/lib/bench'
-import type { Workload } from '@/lib/bench-workloads'
+import type { Stats, WorkloadResult } from '@/lib/bench'
+import type { Recording, Workload } from '@/lib/bench-workloads'
 
-export const DASH = '—'
+export const SAMPLES = 30
 
-// The one number formatter: anything not finite and positive prints as a dash.
-export function num(value: number | null | undefined, digits = 2): string {
-  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return DASH
-  return value.toPrecision(digits)
+export const SIDES = [
+  { id: 'rust', name: 'Rust', signal: 'compiled' },
+  { id: 'js', name: 'JavaScript', signal: 'interpreted' },
+] as const
+
+// The run in progress. Without lanes it is warming up; `race` is set while the recorded runs play.
+export interface Live {
+  id: string
+  size: number
+  samples: Record<string, number[]>
+  lanes?: Record<string, Recording>
+  race?: Race
+  secondsLeft?: number
 }
 
-export function ms(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return DASH
-  const text = value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value >= 1 ? value.toFixed(2) : value.toPrecision(2)
-  return `${text} ms`
+// Both lanes play from the same moment, slowed by the same factor.
+export interface Race { startedAt: number; slowdown: number }
+
+// A finished run: the numbers, and the picture each engine drew
+export interface Run { result: WorkloadResult; lanes: Record<string, Recording> }
+
+const places = (value: number) => (value >= 100 ? 0 : value >= 10 ? 1 : 2)
+
+// Milliseconds, or microseconds below a hundredth of one. `like` fixes the precision while a clock runs.
+export function ms(value: number | null | undefined, like = value): string {
+  if (value === null || value === undefined || like === null || like === undefined || !Number.isFinite(value) || like <= 0) return 'not run'
+  return like < 0.01 ? `${(value * 1000).toFixed(places(like * 1000))} µs` : `${value.toFixed(places(like))} ms`
 }
 
-export function count(value: number | null | undefined): string {
-  return value === null || value === undefined || !Number.isFinite(value) ? DASH : Math.round(value).toLocaleString('en-US')
+export function count(value: number): string {
+  return Math.round(value).toLocaleString('en-US')
+}
+
+export function range(stats: Stats): string {
+  const [low] = ms(stats.p10, stats.p90).split(' ')
+  return `${low} to ${ms(stats.p90)}`
 }
 
 export function median(values: number[]): number | null {
@@ -26,63 +48,55 @@ export function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
 }
 
-export type RowState = 'idle' | 'differ' | 'verdict' | 'single'
-
-export function rowState(result: WorkloadResult | undefined): RowState {
-  if (!result) return 'idle'
-  if (!result.valid) return 'differ'
-  return result.verdict ? 'verdict' : 'single'
+// The faster side, or null where the difference is smaller than the spread of the samples:
+// each median inside the other side's 10th to 90th percentile range.
+export function leader(result: WorkloadResult | undefined): 'rust' | 'js' | null {
+  if (!result?.valid || !result.faster || !result.ratio) return null
+  const { rust, js } = result.stats
+  if (!rust || !js) return null
+  const inside = (value: number, s: Stats) => value >= s.p10 && value <= s.p90
+  if (result.ratio <= 1.005 || (inside(rust.median, js) && inside(js.median, rust))) return null
+  return result.faster as 'rust' | 'js'
 }
 
-// A ratio rounded to 1.00 cannot support a displayed winner.
-export function leader(result: WorkloadResult | undefined) {
-  return result?.valid && result.ratio && result.ratio > 1.005 ? result.faster : null
+function speedup(faster: 'rust' | 'js', ratio: number) {
+  return `${faster === 'rust' ? 'Rust' : 'JavaScript'} ${ratio.toFixed(ratio < 1.05 ? 2 : ratio < 10 ? 1 : 0)}x faster`
 }
 
-function speedup(faster: string | null, ratio: number) {
-  if (ratio <= 1.005) return 'Within 0.5%'
-  return `${faster === 'rust' ? 'Rust' : 'JavaScript'} ${ratio.toFixed(ratio < 1.05 ? 2 : 1)}x faster`
+export function verdictText(result: WorkloadResult): string {
+  if (!result.valid) return 'Outputs differ, no verdict'
+  if (!result.ratio) return 'JavaScript only, no verdict'
+  const faster = leader(result)
+  return faster ? speedup(faster, result.ratio) : 'Too close to call'
 }
 
-export function verdictText(result: WorkloadResult | undefined): string {
-  const state = rowState(result)
-  if (state === 'differ') return 'Outputs differ'
-  if (state === 'verdict' && result?.ratio) return speedup(result.faster, result.ratio)
-  if (state === 'single') return 'JavaScript only, no verdict'
-  return 'Not run'
+export function verdictSignal(result: WorkloadResult): 'change' | 'compiled' | 'interpreted' | undefined {
+  if (!result.valid) return 'change'
+  const faster = leader(result)
+  return faster ? (faster === 'rust' ? 'compiled' : 'interpreted') : undefined
 }
 
 // The cells of one results row, shared by the on-screen table and the copied Markdown.
-export function cells(w: Workload, result: WorkloadResult | undefined): string[] {
-  return [
-    result ? `${w.label}, ${w.sizeLabel(result.size)}` : w.label,
-    ms(result?.stats.rust?.median),
-    ms(result?.stats.js?.median),
-    result ? verdictText(result) : DASH,
-  ]
+export function cells(w: Workload, result: WorkloadResult): string[] {
+  return [w.label, w.sizeLabel(result.size), ms(result.stats.rust?.median), ms(result.stats.js?.median), verdictText(result)]
 }
 
-export const TABLE_HEAD = ['Workload', 'Rust median', 'JavaScript median', 'Verdict']
+export const TABLE_HEAD = ['Workload', 'Size', 'Rust median', 'JavaScript median', 'Verdict']
 
-export function markdown(rows: { w: Workload; result?: WorkloadResult }[]): string {
-  const line = (row: string[]) => `| ${row.join(' | ')} |`
-  return [
-    line(TABLE_HEAD),
-    line(TABLE_HEAD.map(() => '---')),
-    ...rows.filter(r => r.result).map(r => line(cells(r.w, r.result))),
-  ].join('\n')
+export function markdown(rows: string[][]): string {
+  return [TABLE_HEAD, TABLE_HEAD.map(() => '---'), ...rows].map(row => `| ${row.join(' | ')} |`).join('\n')
 }
 
 // Geometric mean of JavaScript time over Rust time, over results where both ran and agreed.
-export function geomean(results: (WorkloadResult | undefined)[]): { text: string; n: number } | null {
+export function geomean(results: (WorkloadResult | undefined)[]): { text: string; faster: 'rust' | 'js' | null; n: number } {
   const logs: number[] = []
   for (const r of results) {
     const rust = r?.stats.rust?.median
     const js = r?.stats.js?.median
-    if (r?.valid && rust && js && rust > 0 && js > 0) logs.push(Math.log(js / rust))
+    if (r?.valid && rust && js) logs.push(Math.log(js / rust))
   }
-  if (logs.length === 0) return null
-  const g = Math.exp(logs.reduce((a, b) => a + b, 0) / logs.length)
-  if (!Number.isFinite(g) || g <= 0) return null
-  return { text: speedup(g >= 1 ? 'rust' : 'js', Math.max(g, 1 / g)), n: logs.length }
+  const mean = Math.exp(logs.reduce((a, b) => a + b, 0) / Math.max(1, logs.length))
+  const ratio = Math.max(mean, 1 / mean)
+  const faster = ratio <= 1.005 ? null : mean > 1 ? 'rust' : 'js'
+  return { text: faster ? speedup(faster, ratio) : 'Too close to call', faster, n: logs.length }
 }

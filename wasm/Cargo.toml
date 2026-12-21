@@ -33,15 +33,15 @@ features = [
 ]
 
 [profile.release]
-# Optimize for size - critical for GitHub Pages constraints
-opt-level = "s"          # Optimize for size
+# Speed over size: the demos time this code, and opt-level 3 adds about 15% to the binary
+opt-level = 3            # Optimize for speed
 lto = true               # Link-time optimization
 codegen-units = 1        # Single codegen unit for better optimization
 panic = "abort"          # Smaller panic handler
 strip = true             # Strip debug symbols
 
 [profile.release.package."*"]
-opt-level = "s"
+opt-level = 3
 
 # Additional size optimizations
 [profile.wee]

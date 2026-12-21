@@ -73,8 +73,6 @@ export interface BenchResult {
   verdict: string | null
   faster: string | null
   ratio: number | null
-  // The first side's output from the untimed agreement run, for building previews.
-  output?: unknown
 }
 
 export interface MeasureOptions {
@@ -100,7 +98,7 @@ function quantile(sorted: number[], q: number): number {
 }
 
 // Builds n inputs untimed, then times a single span around the n runs.
-async function timeBatch<I, O>(side: Side<I, O>, n: number, now: () => number): Promise<number> {
+export async function timeBatch<I, O>(side: Side<I, O>, n: number, now: () => number): Promise<number> {
   const prepare = side.prepare
   const inputs: I[] | null = prepare ? Array.from({ length: n }, () => prepare()) : null
   const t0 = now()
@@ -109,6 +107,20 @@ async function timeBatch<I, O>(side: Side<I, O>, n: number, now: () => number): 
     if (r instanceof Promise) await r
   }
   return Math.max(now() - t0, MIN_SPAN_MS)
+}
+
+// The smallest non-zero step performance.now() takes over a short spin.
+export function timerStep(): number | null {
+  const start = performance.now()
+  let last = start
+  let smallest = Infinity
+  for (let t = start, steps = 0; steps < 20 && t - start < 25; t = performance.now()) {
+    if (t === last) continue
+    smallest = Math.min(smallest, t - last)
+    last = t
+    steps++
+  }
+  return Number.isFinite(smallest) ? smallest : null
 }
 
 export function verdict(sides: { label: string; median: number }[]): { text: string; faster: number; ratio: number } | null {
@@ -198,14 +210,15 @@ export async function measure<I, O>(sides: Side<I, O>[], options: MeasureOptions
     verdict: v ? v.text : null,
     faster: v ? sides[v.faster].id : null,
     ratio: v ? v.ratio : null,
-    output,
   }
 }
 
-export type WorkloadResult = BenchResult & { workload: string; size: number; preview: unknown }
+export type WorkloadResult = BenchResult & { workload: string; size: number }
 
 export interface WasmStatus {
   wasm: boolean
   error?: string
+  // The smallest step performance.now() takes in the worker, where the timing happens
+  timerMs: number | null
   info: { loadMs: number; rawBytes: number; encodedBytes: number | null } | null
 }

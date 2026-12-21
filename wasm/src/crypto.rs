@@ -50,71 +50,6 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-// MD5-like hash (simplified demonstration version)
-#[wasm_bindgen]
-pub fn demo_md5_hash(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut hash = [0u32; 4];
-
-    // Initialize hash values (MD5 constants)
-    hash[0] = 0x67452301;
-    hash[1] = 0xEFCDAB89;
-    hash[2] = 0x98BADCFE;
-    hash[3] = 0x10325476;
-
-    // Simple mixing function (not actual MD5, just for demonstration)
-    for (i, &byte) in bytes.iter().enumerate() {
-        let idx = i % 4;
-        hash[idx] = hash[idx].wrapping_add(byte as u32);
-        hash[idx] = hash[idx].rotate_left(7);
-        hash[idx] ^= hash[(idx + 1) % 4];
-    }
-
-    // Final mixing
-    for i in 0..4 {
-        hash[i] = hash[i].wrapping_mul(0x9E3779B9);
-        hash[i] ^= hash[i] >> 16;
-    }
-
-    format!("{:08x}{:08x}{:08x}{:08x}", hash[0], hash[1], hash[2], hash[3])
-}
-
-// SHA-like hash (simplified demonstration version)
-#[wasm_bindgen]
-pub fn demo_sha_hash(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut hash = [0u32; 8];
-
-    // Initialize hash values (SHA-256 initial constants)
-    hash[0] = 0x6A09E667;
-    hash[1] = 0xBB67AE85;
-    hash[2] = 0x3C6EF372;
-    hash[3] = 0xA54FF53A;
-    hash[4] = 0x510E527F;
-    hash[5] = 0x9B05688C;
-    hash[6] = 0x1F83D9AB;
-    hash[7] = 0x5BE0CD19;
-
-    // Simple mixing (not actual SHA, just for demonstration)
-    for (i, &byte) in bytes.iter().enumerate() {
-        let idx = i % 8;
-        hash[idx] = hash[idx].wrapping_add(byte as u32);
-        hash[idx] = hash[idx].rotate_right(11);
-        hash[idx] ^= hash[(idx + 1) % 8];
-    }
-
-    // Final compression
-    for i in 0..8 {
-        hash[i] = hash[i].wrapping_mul(0x9E3779B9);
-        hash[i] ^= hash[i] >> 13;
-        hash[i] = hash[i].wrapping_mul(0x85EBCA6B);
-        hash[i] ^= hash[i] >> 16;
-    }
-
-    format!("{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7])
-}
-
 // Caesar cipher implementation
 #[wasm_bindgen]
 pub fn caesar_encrypt(text: &str, shift: i32) -> String {
@@ -279,8 +214,6 @@ pub fn crypto_performance_test(iterations: u32) -> f64 {
         // Test various hash functions
         let _simple = simple_hash(&input);
         let _fnv = fnv1a_hash(&input);
-        let _md5_demo = demo_md5_hash(&input);
-        let _sha_demo = demo_sha_hash(&input);
 
         // Test encryption
         let _caesar = caesar_encrypt(&input, (i % 26) as i32);
@@ -299,25 +232,6 @@ pub fn crypto_performance_test(iterations: u32) -> f64 {
     );
 
     duration
-}
-
-// Avalanche effect demonstration
-#[wasm_bindgen]
-pub fn demonstrate_avalanche_effect(input1: &str, input2: &str) -> Vec<u32> {
-    let hash1 = demo_sha_hash(input1);
-    let hash2 = demo_sha_hash(input2);
-
-    let mut differences = Vec::new();
-    let chars1: Vec<char> = hash1.chars().collect();
-    let chars2: Vec<char> = hash2.chars().collect();
-
-    for (i, (&c1, &c2)) in chars1.iter().zip(chars2.iter()).enumerate() {
-        if c1 != c2 {
-            differences.push(i as u32);
-        }
-    }
-
-    differences
 }
 
 // Hash collision demonstration (intentionally simple for educational purposes)
