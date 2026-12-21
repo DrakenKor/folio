@@ -1,35 +1,51 @@
 import updateSource from '@/shaders/particles-update.glsl'
-import updateFragment from '@/shaders/particles-update-fragment.glsl'
+import resampleSource from '@/shaders/particles-resample.glsl'
+import emptyFragment from '@/shaders/particles-update-fragment.glsl'
 import drawSource from '@/shaders/particles-draw.glsl'
 import drawFragment from '@/shaders/particles-draw-fragment.glsl'
 
 export type Palette = 'bone' | 'velocity' | 'spectrum'
 export type Rgb = [number, number, number]
 
+// Where the frame sits on the stage, in stage units: the stage is 2 tall, y up
+export interface View {
+  x: number
+  y: number
+  scale: number
+}
+
 export interface Forces {
   dt: number
   time: number
+  // 0 leaves the points to the flow
   spring: number
   flow: number
   drag: number
-  // Stage units: the stage is 2 tall
-  reach: number
-  // +1 push, -1 pull, 0 off
-  pointerSign: number
-  fit: number
-  // Where the shape sits, in stage units
-  center: [number, number]
+  // Seconds since the homes last changed
+  since: number
+  // Maps homes into the frame: fit, tilt and turn, column major
+  shape: [number, number, number, number]
+  view: View
   aspect: number
-  // x, y pairs in stage units, five at most
-  pointers: number[]
+  // Frame units
+  reach: number
+  pointerCount: number
+  // x, y and last frame's x, y for each, in frame units
+  pointers: Float32Array
+  // +1 pushes, -1 pulls
+  force: Float32Array
   scatter: number
   scatterCenter: [number, number]
 }
 
 export interface Look {
+  view: View
   aspect: number
   // Backing pixels
   size: number
+  alpha: number
+  // Seconds since the homes last changed
+  since: number
   palette: Palette
   bone: Rgb
   teal: Rgb
@@ -37,15 +53,15 @@ export interface Look {
   pink: Rgb
 }
 
+export const MAX_POINTERS = 5
 const PALETTES: Palette[] = ['bone', 'velocity', 'spectrum']
-const STRIDE = 16 // bytes per point in a state buffer: position and velocity
-const MAX_POINTERS = 5
-// Brightness per point scales with 1 / sqrt(count); this sets the overall level
-const ALPHA = 160
-
-let live = 0
-// How many GL buffers this module has created and not yet deleted
-export const liveBuffers = () => live
+const STATE_BYTES = 16 // position and velocity
+const HOME_BYTES = 12 // position and tone
+// A vertex attribute's stride tops out at 255 bytes
+const MAX_SKIP = 8
+// Seeds are dealt for this many points; a smaller count takes every nth
+const SEEDS = 2 ** 20
+const CLOUD_TONE = 0.6
 
 function program(gl: WebGL2RenderingContext, vertex: string, fragment: string, varyings?: string[]) {
   const make = (type: number, source: string) => {
@@ -71,10 +87,11 @@ function program(gl: WebGL2RenderingContext, vertex: string, fragment: string, v
 /**
  * Position and velocity for every point live in two GPU buffers. A step reads
  * one and writes the other through transform feedback, then they swap; the CPU
- * never sees the positions. Homes and seeds sit in a third, static buffer.
+ * never sees the positions. Homes sit in two static buffers, current and previous.
  */
 export function createSimulation(gl: WebGL2RenderingContext) {
-  const update = program(gl, updateSource, updateFragment, ['v_state'])
+  const update = program(gl, updateSource, emptyFragment, ['v_state'])
+  const resample = program(gl, resampleSource, emptyFragment, ['v_state'])
   const draw = program(gl, drawSource, drawFragment)
   const feedback = gl.createTransformFeedback()!
   const locations = new Map<WebGLProgram, Map<string, WebGLUniformLocation | null>>()
@@ -88,133 +105,199 @@ export function createSimulation(gl: WebGL2RenderingContext) {
   let count = 0
   let read = 0
   let state: WebGLBuffer[] = []
-  let homesBuffer: WebGLBuffer | null = null
-  let seedBuffer: WebGLBuffer | null = null
+  // The homes, then the ones before them
+  let homeBuffers: WebGLBuffer[] = []
+  // True until the first homes for this count arrive
+  let fresh = true
   let vaos: WebGLVertexArrayObject[] = []
 
   const buffer = (data: Float32Array | number, usage: number) => {
     const made = gl.createBuffer()!
-    live += 1
     gl.bindBuffer(gl.ARRAY_BUFFER, made)
     gl.bufferData(gl.ARRAY_BUFFER, data as Float32Array, usage)
     return made
   }
+  const drop = (made: WebGLBuffer) => {
+    gl.deleteBuffer(made)
+  }
   const release = () => {
     vaos.forEach(vao => gl.deleteVertexArray(vao))
-    ;[...state, homesBuffer, seedBuffer].forEach(made => {
-      if (!made) return
-      gl.deleteBuffer(made)
-      live -= 1
-    })
+    ;[...state, ...homeBuffers].forEach(drop)
     vaos = []
     state = []
-    homesBuffer = seedBuffer = null
+    homeBuffers = []
   }
 
-  // Start in a tilted, rippled vortex with a diffuse outer halo.
-  const setCount = (next: number, fit: number, center: [number, number]) => {
+  // Runs the bound program and vertex array into `target`, with nothing drawn
+  const feed = (target: WebGLBuffer, run: () => void) => {
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, feedback)
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, target)
+    gl.enable(gl.RASTERIZER_DISCARD)
+    gl.beginTransformFeedback(gl.POINTS)
+    run()
+    gl.endTransformFeedback()
+    gl.disable(gl.RASTERIZER_DISCARD)
+    // A buffer cannot stay bound for writing while it is read for drawing
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null)
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null)
+  }
+
+  // A tilted, rippled vortex with a diffuse halo. Points run around it in
+  // index order, so neighbours leave for neighbouring homes.
+  const cloud = () => {
+    const initial = new Float32Array(count * 4)
+    for (let n = 0; n < count; n++) {
+      const angle = ((n + Math.random()) / count) * Math.PI * 2
+      const band = Math.random()
+      const radius = 0.5 + 0.9 * band + (Math.random() - 0.5) ** 3 * 4
+      const x = radius * Math.cos(angle)
+      const y = radius * (0.46 * Math.sin(angle) + 0.21 * Math.sin(3 * angle + 6 * band))
+      initial[n * 4] = x
+      initial[n * 4 + 1] = y + 0.28 * x
+      initial[n * 4 + 2] = -y
+      initial[n * 4 + 3] = 0.5 * x
+    }
+    return initial
+  }
+
+  // The live points split or thinned to another count, where they are
+  const carry = (next: number) => {
+    let from = state[read]
+    let have = count
+    const vao = gl.createVertexArray()
+    gl.useProgram(resample)
+    gl.bindVertexArray(vao)
+    gl.enableVertexAttribArray(0)
+    while (have !== next) {
+      const split = next > have ? next / have : 1
+      const skip = next < have ? Math.min(MAX_SKIP, have / next) : 1
+      const to = buffer(((have * split) / skip) * STATE_BYTES, gl.DYNAMIC_COPY)
+      gl.bindBuffer(gl.ARRAY_BUFFER, from)
+      gl.vertexAttribPointer(0, 4, gl.FLOAT, false, STATE_BYTES * skip, 0)
+      gl.vertexAttribDivisor(0, split > 1 ? 1 : 0)
+      gl.bindBuffer(gl.ARRAY_BUFFER, null)
+      gl.uniform1f(where(resample, 'u_spread'), split > 1 ? 0.002 : 0)
+      feed(to, () => {
+        if (split > 1) gl.drawArraysInstanced(gl.POINTS, 0, split, have)
+        else gl.drawArrays(gl.POINTS, 0, have / skip)
+      })
+      if (from !== state[read]) drop(from)
+      from = to
+      have = (have * split) / skip
+    }
+    gl.deleteVertexArray(vao)
+    return from
+  }
+
+  // Replaces the homes only: positions and velocities are left where they are
+  const setHomes = (homes: Float32Array) => {
+    const [current, before] = homeBuffers
+    if (!fresh) {
+      gl.bindBuffer(gl.COPY_READ_BUFFER, current)
+      gl.bindBuffer(gl.COPY_WRITE_BUFFER, before)
+      gl.copyBufferSubData(gl.COPY_READ_BUFFER, gl.COPY_WRITE_BUFFER, 0, 0, homes.byteLength)
+    }
+    for (const target of fresh ? homeBuffers : [current]) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, target)
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, homes)
+    }
+    fresh = false
+  }
+
+  // One pair of state buffers per count. The first count starts the cloud;
+  // after that the points on screen are carried over. Homes need setting again.
+  const setCount = (next: number) => {
+    if (next === count) return
+    const carried = count ? carry(next) : null
     release()
     count = next
     read = 0
-    const initial = new Float32Array(count * 4)
-    const seeds = new Float32Array(count)
-    for (let n = 0; n < count; n++) {
-      const angle = Math.random() * Math.PI * 2
-      const band = Math.random()
-      const radius = fit * (0.58 + band + (Math.random() - 0.5) ** 3 * 4)
-      const x = radius * Math.cos(angle)
-      const y = radius * (0.46 * Math.sin(angle) + 0.21 * Math.sin(3 * angle + 6 * band))
-      initial[n * 4] = center[0] + x
-      initial[n * 4 + 1] = center[1] + y + 0.28 * x
-      initial[n * 4 + 2] = -y
-      initial[n * 4 + 3] = 0.5 * x
-      seeds[n] = Math.random()
+    fresh = true
+    const start = carried ? null : cloud()
+    state = [carried ?? buffer(start!, gl.DYNAMIC_COPY), buffer(count * STATE_BYTES, gl.DYNAMIC_COPY)]
+    homeBuffers = [0, 1].map(() => buffer(count * HOME_BYTES, gl.STATIC_DRAW))
+    if (start) {
+      // Until there are homes, the cloud lends its own places and an even tone
+      const lent = new Float32Array(count * 3)
+      for (let n = 0; n < count; n++) lent.set([start[n * 4], start[n * 4 + 1], CLOUD_TONE], n * 3)
+      setHomes(lent)
     }
-    state = [buffer(initial, gl.DYNAMIC_COPY), buffer(count * STRIDE, gl.DYNAMIC_COPY)]
-    homesBuffer = buffer(new Float32Array(count * 2), gl.STATIC_DRAW)
-    seedBuffer = buffer(seeds, gl.STATIC_DRAW)
     vaos = state.map(current => {
       const vao = gl.createVertexArray()!
       gl.bindVertexArray(vao)
       gl.bindBuffer(gl.ARRAY_BUFFER, current)
       gl.enableVertexAttribArray(0)
       gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0)
-      gl.bindBuffer(gl.ARRAY_BUFFER, homesBuffer)
-      gl.enableVertexAttribArray(1)
-      gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0)
-      gl.bindBuffer(gl.ARRAY_BUFFER, seedBuffer)
-      gl.enableVertexAttribArray(2)
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 0, 0)
+      homeBuffers.forEach((homes, i) => {
+        gl.bindBuffer(gl.ARRAY_BUFFER, homes)
+        gl.enableVertexAttribArray(1 + i)
+        gl.vertexAttribPointer(1 + i, 3, gl.FLOAT, false, 0, 0)
+      })
       return vao
     })
     gl.bindVertexArray(null)
   }
 
-  // Replaces the homes only: positions and velocities are left where they are
-  const setHomes = (homes: Float32Array) => {
-    gl.bindBuffer(gl.ARRAY_BUFFER, homesBuffer)
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, homes)
-  }
-
   // Puts every point on its home, at rest
-  const cut = (homes: Float32Array, fit: number, center: [number, number]) => {
+  const cut = (homes: Float32Array, [a, b, c, d]: Forces['shape']) => {
     const next = new Float32Array(count * 4)
     for (let n = 0; n < count; n++) {
-      next[n * 4] = homes[n * 2] * fit + center[0]
-      next[n * 4 + 1] = homes[n * 2 + 1] * fit + center[1]
+      const x = homes[n * 3]
+      const y = homes[n * 3 + 1]
+      next[n * 4] = a * x + c * y
+      next[n * 4 + 1] = b * x + d * y
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, state[read])
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, next)
+    // Left bound, it could not be written to by the next step but one
+    gl.bindBuffer(gl.ARRAY_BUFFER, null)
   }
 
   const step = (forces: Forces) => {
     gl.useProgram(update)
     const f = (name: string, value: number) => gl.uniform1f(where(update, name), value)
+    const { view, aspect } = forces
     f('u_dt', forces.dt)
     f('u_time', forces.time)
     f('u_spring', forces.spring)
     f('u_flow', forces.flow)
     f('u_drag', forces.drag)
+    f('u_free', forces.spring === 0 ? 1 : 0)
+    f('u_since', forces.since)
     f('u_reach', forces.reach)
-    f('u_pointerSign', forces.pointerSign)
-    f('u_fit', forces.fit)
     f('u_scatter', forces.scatter)
-    gl.uniform2f(where(update, 'u_center'), ...forces.center)
-    gl.uniform2f(where(update, 'u_bounds'), forces.aspect + 0.05, 1.05)
-    gl.uniform2f(where(update, 'u_scatterCenter'), ...forces.scatterCenter)
-    gl.uniform1i(where(update, 'u_pointerCount'), forces.pointers.length / 2)
-    const pointers = new Float32Array(MAX_POINTERS * 2)
-    pointers.set(forces.pointers.slice(0, MAX_POINTERS * 2))
-    gl.uniform2fv(where(update, 'u_pointers'), pointers)
+    gl.uniform1i(where(update, 'u_stride'), SEEDS / count)
+    gl.uniform1i(where(update, 'u_pointerCount'), forces.pointerCount)
+    gl.uniformMatrix2fv(where(update, 'u_shape'), false, forces.shape)
+    gl.uniform4f(where(update, 'u_view'), view.x, view.y, view.scale, view.scale)
+    gl.uniform2f(where(update, 'u_bounds'), aspect + 0.05, 1.05)
+    gl.uniform2fv(where(update, 'u_scatterCenter'), forces.scatterCenter)
+    gl.uniform4fv(where(update, 'u_pointers'), forces.pointers)
+    gl.uniform1fv(where(update, 'u_force'), forces.force)
 
     gl.bindVertexArray(vaos[read])
-    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, feedback)
-    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, state[1 - read])
-    gl.enable(gl.RASTERIZER_DISCARD)
-    gl.beginTransformFeedback(gl.POINTS)
-    gl.drawArrays(gl.POINTS, 0, count)
-    gl.endTransformFeedback()
-    gl.disable(gl.RASTERIZER_DISCARD)
-    // A buffer cannot stay bound for writing while it is read for drawing
-    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null)
-    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null)
+    feed(state[1 - read], () => gl.drawArrays(gl.POINTS, 0, count))
     read = 1 - read
   }
 
   const render = (look: Look) => {
+    const { view } = look
     gl.clearColor(0, 0, 0, 1)
     gl.clear(gl.COLOR_BUFFER_BIT)
     gl.useProgram(draw)
+    gl.uniform4f(where(draw, 'u_view'), view.x, view.y, view.scale, view.scale)
     gl.uniform1f(where(draw, 'u_aspect'), look.aspect)
     gl.uniform1f(where(draw, 'u_size'), look.size)
-    gl.uniform1f(where(draw, 'u_alpha'), Math.min(1, ALPHA / Math.sqrt(count)))
+    gl.uniform1f(where(draw, 'u_alpha'), look.alpha)
+    gl.uniform1f(where(draw, 'u_since'), look.since)
     gl.uniform1i(where(draw, 'u_palette'), PALETTES.indexOf(look.palette))
     gl.uniform3fv(where(draw, 'u_bone'), look.bone)
     gl.uniform3fv(where(draw, 'u_teal'), look.teal)
     gl.uniform3fv(where(draw, 'u_amber'), look.amber)
     gl.uniform3fv(where(draw, 'u_pink'), look.pink)
+    // Additive with a soft shoulder: crowded points approach white, never clip to it
     gl.enable(gl.BLEND)
-    gl.blendFunc(gl.ONE, gl.ONE)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR)
     gl.bindVertexArray(vaos[read])
     gl.drawArrays(gl.POINTS, 0, count)
     gl.bindVertexArray(null)
@@ -223,8 +306,7 @@ export function createSimulation(gl: WebGL2RenderingContext) {
   const dispose = () => {
     release()
     gl.deleteTransformFeedback(feedback)
-    gl.deleteProgram(update)
-    gl.deleteProgram(draw)
+    ;[update, resample, draw].forEach(made => gl.deleteProgram(made))
   }
 
   return {
@@ -235,7 +317,7 @@ export function createSimulation(gl: WebGL2RenderingContext) {
     render,
     dispose,
     // The state buffer holding the latest positions, then its twin, then homes
-    buffers: () => [state[read], state[1 - read], homesBuffer],
+    buffers: () => [state[read], state[1 - read], ...homeBuffers],
     count: () => count
   }
 }
