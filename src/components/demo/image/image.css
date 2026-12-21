@@ -3,56 +3,59 @@
 .image-seam-area {
   position: absolute;
   z-index: 2;
-  cursor: ew-resize;
   touch-action: pan-y;
 }
 
-.image-lens {
-  position: absolute;
-  translate: -50%;
-  pointer-events: none;
-  overflow: hidden;
-  z-index: 1;
-  border-radius: 50%;
-  background: var(--demo-black);
-  box-shadow: 0 0 0 2px var(--demo-white), 0 0 0 4px var(--demo-black), 0 6px 24px var(--demo-veil);
+.image-seam-area[data-active='true'] {
+  cursor: ew-resize;
 }
 
-.image-lens canvas {
-  width: 100%;
+/* A very long or tall picture still gives a finger something to hold */
+.image-seam-area::after {
+  content: '';
+  position: absolute;
+  inset: min(0px, (100% - 44px) / 2) 0;
 }
 
-.image-lens span {
+/* The two sides are named in the band above the picture, either side of the line */
+.image-side {
   position: absolute;
-  bottom: 0;
-  left: 50%;
-  translate: -50%;
-  padding: 2px 10px 4px;
-  background: var(--demo-black);
-  color: var(--demo-white);
+  bottom: calc(100% + 5px);
+  padding: 0 10px;
   font-size: 12px;
-  border-radius: var(--radius-control);
-  z-index: 1;
+  line-height: 18px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.image-side[data-side='right'] {
+  color: var(--demo-white);
 }
 
 .image-seam {
   position: absolute;
   top: 0;
   bottom: 0;
+  z-index: 2;
   width: 0;
   pointer-events: none;
 }
 
-.image-lens::before,
-.image-seam::before {
+.image-seam::before,
+.image-lens::before {
   content: '';
   position: absolute;
   top: 0;
   bottom: 0;
-  left: calc(50% - 0.5px);
+  left: -0.5px;
   width: 1px;
   background: var(--demo-white);
-  box-shadow: 0 0 0 1px var(--demo-veil);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+}
+
+/* The line runs up between the two names */
+.image-seam::before {
+  top: -22px;
 }
 
 .image-seam-handle {
@@ -64,140 +67,290 @@
   height: 44px;
   margin: -22px 0 0 -22px;
   pointer-events: auto;
-  cursor: move;
+  cursor: grab;
   touch-action: none;
 }
 
-.image-seam-handle::before,
-.image-seam-handle::after {
-  content: '';
-  position: absolute;
-  width: 10px;
-  height: 10px;
-  border: solid var(--demo-white);
-  border-width: 0 2px 2px 0;
-  filter: drop-shadow(0 0 2px var(--demo-black));
-}
-
-.image-seam-handle::before {
-  transform: translateX(-20px) rotate(135deg);
-}
-
-.image-seam-handle::after {
-  transform: translateX(20px) rotate(-45deg);
-}
-
-.image-seam-handle span {
-  width: 14px;
-  height: 14px;
-  background: var(--demo-white);
-  border: 1px solid var(--demo-black);
-  transform: rotate(45deg);
+.image-seam-handle:active {
+  cursor: grabbing;
 }
 
 .image-seam-handle:focus-visible {
   outline: none;
 }
 
-.image-seam-handle:focus-visible span {
+.image-seam-handle span {
+  width: 16px;
+  height: 16px;
+  background: var(--demo-white);
+  box-shadow: 0 0 0 2px var(--demo-black);
+  transform: rotate(45deg);
+  transition: transform var(--dur-quick) var(--ease);
+}
+
+.image-seam-area:hover .image-seam-handle span {
+  transform: rotate(45deg) scale(1.2);
+}
+
+.image-seam-handle:focus-visible:not([data-pointer]) span {
   outline: 2px solid var(--demo-white);
   outline-offset: 4px;
 }
 
-.image-empty {
+/* Open only while the seam is held, so the picture is whole at rest */
+.image-lens {
   position: absolute;
-  inset: 0;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  margin: 0;
-  padding: var(--demo-gutter);
-  text-align: center;
+  z-index: 3;
+  overflow: hidden;
+  background: var(--demo-black);
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--demo-white), 0 0 0 4px var(--demo-black);
+  opacity: 0;
+  transform: translateX(-50%) scale(0.9);
+  transition:
+    opacity var(--dur-move) var(--ease),
+    top var(--dur-quick) var(--ease),
+    transform var(--dur-move) var(--ease);
   pointer-events: none;
 }
 
-/* The filter strip: text buttons along the bottom, the active one underlined */
-.image-strip {
+.image-lens[data-open='true'] {
+  opacity: var(--near);
+  transform: translateX(-50%);
+  transition-duration: var(--dur-quick);
+}
+
+.image-lens::before {
+  left: calc(50% - 0.5px);
+}
+
+.image-lens canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.image-lens span {
   position: absolute;
-  left: var(--demo-gutter);
-  right: calc(var(--demo-gutter) + 88px);
-  bottom: calc(var(--demo-sheet) + 8px);
-  z-index: 4;
-  display: flex;
-  gap: 20px;
-  width: fit-content;
-  max-width: calc(100% - 2 * var(--demo-gutter) - 88px);
-  padding: 0 14px;
-  overflow-x: auto;
-  white-space: nowrap;
+  bottom: 0;
+  left: 50%;
+  padding: 1px 12px 5px;
+  color: var(--demo-white);
+  font-size: 12px;
+  background: var(--demo-black);
+  border-radius: 10px 10px 0 0;
+  transform: translateX(-50%);
+}
+
+/* Messages sit at the top of the picture, clear of the sheet on a phone */
+.image-message,
+.image-drop {
+  position: absolute;
+  z-index: 8;
+  margin: 0;
+  color: var(--demo-text);
   background: var(--demo-veil);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--demo-line);
   border-radius: var(--radius-control);
-  scrollbar-width: none;
+  pointer-events: none;
 }
 
-.image-strip::-webkit-scrollbar {
+.image-message {
+  top: calc(var(--demo-bar) + 48px);
+  left: calc((100% - 344px) / 2);
+  width: max-content;
+  max-width: min(46ch, 100% - 2 * var(--demo-gutter) - 344px);
+  padding: 10px 16px;
+  transform: translateX(-50%);
+  /* A picture that opens at once never shows this */
+  animation: image-appear var(--dur-quick) ease 200ms both;
+}
+
+.image-message[data-failed='true'] {
+  border-color: var(--signal-change);
+  animation-delay: 0ms;
+}
+
+.image-drop {
+  inset: calc(var(--demo-bar) + 16px) var(--demo-gutter) calc(var(--demo-sheet) + 24px);
+  display: grid;
+  place-items: center;
+  color: var(--demo-white);
+  font-size: 15px;
+  border-radius: var(--radius-rail);
+  border-color: var(--demo-white);
+  animation: image-appear var(--dur-quick) ease both;
+}
+
+@keyframes image-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The filter strip */
+.image-strip {
+  position: absolute;
+  left: var(--demo-gutter);
+  bottom: calc(var(--demo-sheet) + 12px);
+  z-index: 4;
+  /* Leaves the corner to the Notes link */
+  max-width: calc(100% - 2 * var(--demo-gutter) - 72px);
+}
+
+.image-strip-scroll {
+  display: flex;
+  gap: 4px;
+  padding: 0 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  --fade-before: 0px;
+  --fade-after: 0px;
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-before), #000 calc(100% - var(--fade-after)), transparent);
+}
+
+.image-strip-scroll[data-before='true'] {
+  --fade-before: 56px;
+}
+
+.image-strip-scroll[data-after='true'] {
+  --fade-after: 56px;
+}
+
+.image-strip-scroll::-webkit-scrollbar {
   display: none;
 }
 
 .image-strip button {
+  position: relative;
   flex: none;
   min-height: 44px;
+  padding: 0 10px;
   color: inherit;
   font: inherit;
+  white-space: nowrap;
   cursor: pointer;
   transition: color var(--dur-quick) ease;
 }
 
+.image-strip button:focus-visible {
+  outline-offset: -4px;
+}
+
+.image-strip button::after {
+  content: '';
+  position: absolute;
+  right: 10px;
+  bottom: 7px;
+  left: 10px;
+  height: 2px;
+  background: var(--demo-white);
+  transform: scaleX(0);
+  transition: transform var(--dur-move) var(--ease);
+}
+
 .image-strip button:hover,
-.image-strip button[aria-pressed='true'] {
+.image-strip button[aria-checked='true'] {
   color: var(--demo-white);
 }
 
-.image-strip button[aria-pressed='true'] {
-  text-decoration: underline;
-  text-underline-offset: 6px;
+.image-strip button[aria-checked='true'] {
+  font-weight: 500;
 }
 
-/* The ledger sits above the strip */
+.image-strip button[aria-checked='true']::after {
+  transform: none;
+}
+
+/* The ledger sits above the strip, at one width so its edge never moves */
 .image-stage .demo-ledger-stage {
   bottom: calc(var(--demo-sheet) + 64px);
+  box-sizing: border-box;
+  width: 288px;
 }
 
-.image-note {
-  margin: 0 0 8px;
-  color: var(--demo-dim);
+.image-open {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 4px 0 2px;
+  font-size: 12px;
+}
+
+.image-open button {
+  font-size: 13px;
+}
+
+/* What a filter runs: a kernel, a row of weights or a matrix */
+.image-caption,
+.image-numbers p {
+  margin: 4px 0 0;
   font-size: 12px;
   line-height: 1.5;
 }
 
-/* Kernel grid */
-.image-kernel {
+.image-numbers {
+  margin: 0;
   padding-top: 10px;
 }
 
-.image-kernel legend {
-  float: left;
+.image-numbers svg {
+  display: block;
   width: 100%;
-  padding: 0;
+  height: 44px;
+  margin: 10px 0 8px;
+  fill: var(--demo-bone);
+  border-bottom: 1px solid var(--demo-line);
 }
 
-.image-kernel .demo-segmented {
-  clear: both;
-  padding-top: 0;
+.image-numbers table {
+  width: 100%;
+  margin: 6px 0 4px;
+  font-size: 12px;
+  border-collapse: collapse;
+}
+
+.image-numbers th {
+  padding: 3px 0;
+  font-weight: 400;
+  text-align: right;
+}
+
+.image-numbers th:first-child {
+  text-align: left;
+}
+
+.image-numbers td {
+  color: var(--demo-white);
+  text-align: right;
+}
+
+.image-kernel input[data-zero='true'],
+.image-numbers td[data-zero='true'] {
+  color: inherit;
+}
+
+.image-kernel > .demo-segmented {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.image-kernel > .demo-segmented legend {
+  width: auto;
 }
 
 .image-kernel-grid {
   display: grid;
   gap: 4px;
-  margin: 4px 0 8px;
+  margin: 2px 0 8px;
 }
 
-.image-kernel input,
-.image-kernel-divisor input {
+.image-kernel input[type='text'] {
   min-width: 0;
-  min-height: 44px;
+  min-height: 30px;
   padding: 0 4px;
   color: var(--demo-white);
   font: inherit;
@@ -205,6 +358,15 @@
   background: transparent;
   border: 1px solid var(--demo-line);
   border-radius: 4px;
+  transition: border-color var(--dur-quick) ease;
+}
+
+.image-kernel input[type='text']:hover {
+  border-color: rgba(255, 255, 255, 0.4);
+}
+
+.image-kernel input[type='text']:focus-visible {
+  outline-offset: -1px;
 }
 
 .image-kernel input[aria-invalid='true'] {
@@ -224,14 +386,18 @@
   gap: 10px;
 }
 
-.image-kernel-divisor input {
+.image-kernel-divisor input[type='text'] {
   width: 8ch;
 }
 
-.image-kernel-caption {
-  margin: 4px 0 0;
-  font-size: 12px;
-  line-height: 1.5;
+@media (pointer: coarse) {
+  .image-open span {
+    display: none;
+  }
+
+  .image-kernel input[type='text'] {
+    min-height: 44px;
+  }
 }
 
 /* Size sweep, in the notes */
@@ -241,11 +407,9 @@
 
 .image-chart {
   display: block;
-  width: 100%;
-  max-width: 520px;
-  height: auto;
-  margin: 16px 0;
-  font-size: 11px;
+  max-width: 100%;
+  margin: 16px 0 24px;
+  font-size: 12px;
 }
 
 .image-chart-grid {
@@ -310,15 +474,52 @@
 
 @media (max-width: 767px) {
   .image-strip {
-    right: 0;
     left: 0;
-    width: auto;
+    bottom: calc(var(--demo-sheet) + 4px);
+    width: 100%;
     max-width: none;
-    padding: 0 var(--demo-gutter);
-    border-radius: 0;
+  }
+
+  .image-strip-scroll {
+    padding: 0 6px;
   }
 
   .image-stage .demo-ledger-stage {
-    bottom: calc(var(--demo-sheet) + 56px);
+    bottom: calc(var(--demo-sheet) + 52px);
+    left: 2px;
+  }
+
+  /* A raised sheet covers these, and its veil would let them show through */
+  .image-stage:has(.demo-sheet:not([data-stop='rest'])) :is(.image-strip, .demo-ledger) {
+    opacity: 0;
+  }
+
+  .image-message {
+    left: 50%;
+    max-width: calc(100% - 2 * var(--demo-gutter));
+  }
+
+  /* At rest the sheet has one row, so the slider becomes one: name, track, value */
+  .image-stage .demo-sheet[data-stop='rest'] .demo-slider {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 0;
+    min-height: 44px;
+  }
+
+  .image-stage .demo-sheet[data-stop='rest'] .demo-slider .demo-field-head {
+    display: contents;
+  }
+
+  .image-stage .demo-sheet[data-stop='rest'] .demo-slider output {
+    order: 2;
+    min-width: 5ch;
+    text-align: right;
+  }
+
+  .image-stage .demo-sheet[data-stop='rest'] .demo-slider input[type='range'] {
+    flex: 1;
+    min-width: 0;
   }
 }
