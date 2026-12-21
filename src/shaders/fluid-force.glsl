@@ -2,14 +2,16 @@
 precision highp float;
 precision highp sampler2D;
 
-// Add force: a soft-edged splat where the pointer moved. On the velocity
-// field it adds the pointer's own velocity; on the dye it adds ink. The
-// velocity version also adds vorticity confinement, which feeds the small
+// Add force: a soft-edged stroke along the path the pointer took. On the
+// velocity field it adds the pointer's own velocity; on the dye it adds ink.
+// The velocity version also adds vorticity confinement, which feeds the small
 // whirls that advection would otherwise blur away.
 uniform sampler2D uTarget;
 uniform vec2 uTexel;
+// Where the stroke starts and ends
+uniform vec2 uFrom;
 uniform vec2 uPoint;
-// What the splat adds at its centre: a velocity, or an amount of dye in x
+// What the stroke adds at its middle: a velocity, or an amount of dye in x
 uniform vec2 uPush;
 uniform float uAspect;
 uniform float uRadius;
@@ -29,15 +31,17 @@ float curlAt(vec2 uv) {
 }
 
 void main() {
-  vec2 offset = vUv - uPoint;
-  offset.x *= uAspect;
-  float splat = exp(-dot(offset, offset) / uRadius);
+  vec2 stretch = vec2(uAspect, 1.0);
+  vec2 offset = (vUv - uFrom) * stretch;
+  vec2 path = (uPoint - uFrom) * stretch;
+  offset -= path * clamp(dot(offset, path) / max(dot(path, path), 1e-8), 0.0, 1.0);
+  float stroke = exp(-dot(offset, offset) / uRadius);
   vec4 value = texture(uTarget, vUv);
   if (uDye) {
-    result = value + splat * uPush.x;
+    result = value + stroke * uPush.x;
     return;
   }
-  value.xy += splat * force * uPush;
+  value.xy += stroke * force * uPush;
 
   // Push along the edge of each whirl, towards where the turning is stronger
   vec2 x = vec2(uTexel.x, 0.0), y = vec2(0.0, uTexel.y);

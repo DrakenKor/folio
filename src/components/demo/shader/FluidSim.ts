@@ -7,17 +7,24 @@ import pressure from '@/shaders/fluid-pressure.glsl'
 import project from '@/shaders/fluid-project.glsl'
 import type { ShaderUniforms } from '@/types/shader'
 
-// The passes that carry annotated uniforms, for the rail to read
+// The passes before display that carry annotated uniforms, for the rail to read
 export const FLUID_CONTROL_SOURCE = `${advect}\n${force}`
 
-// Cells along the short side of the canvas
+// Cells along the short side of the canvas. The dye never has more than the
+// screen has pixels.
 const SIM_CELLS = 256
 const DYE_CELLS = 1024
 const JACOBI_STEPS = 20
 // Width of a splat, as a fraction of the canvas height, squared
 const SPLAT_RADIUS = 0.0012
 const SPLAT_DYE = 0.35
-const SEED_DYE = 1.5
+const SEED_DYE = 1.2
+// What each jet gives off in a second: dye, and a push in cells per second
+const JET_DYE = 3
+const JET_PUSH = 1300
+// How much of the fluid's life a still picture shows
+const WARM_STEPS = 150
+const WARM_DT = 1 / 60
 
 const PASSES = {
   'fluid-advect': advect,
@@ -40,13 +47,18 @@ interface Field {
   write: Target
 }
 
+// A stroke from one point to another, as fractions of the canvas with y up. It
+// pushes by its own speed unless it carries a push, in cells per second.
 interface Splat {
+  fromX: number
+  fromY: number
   x: number
   y: number
-  dx: number
-  dy: number
   dye: number
+  push?: [number, number]
 }
+
+const STILL: Splat = { fromX: 0, fromY: 0, x: 0, y: 0, dye: 0 }
 
 const swap = (field: Field) => {
   const read = field.read
@@ -67,6 +79,8 @@ export class FluidSim {
   private pressure: Field | null = null
   private divergence: Target | null = null
   private splats: Splat[] = []
+  // Nothing has been stepped since the fields were emptied
+  untouched = true
 
   // Rendering to half-float textures is an extension, and some phones lack it
   static supported(gl: WebGL2RenderingContext): boolean {
@@ -84,12 +98,18 @@ export class FluidSim {
     return complete
   }
 
-  constructor(gl: WebGL2RenderingContext, manager: ShaderManager) {
+  private constructor(gl: WebGL2RenderingContext, manager: ShaderManager) {
     this.gl = gl
     this.manager = manager
     gl.getExtension('EXT_color_buffer_half_float')
     gl.getExtension('EXT_color_buffer_float')
-    for (const [id, source] of Object.entries(PASSES)) manager.createProgram(id, VERTEX_SHADER, source)
+  }
+
+  // Compiles the passes side by side, off the main thread where it can
+  static async create(gl: WebGL2RenderingContext, manager: ShaderManager): Promise<FluidSim> {
+    const passes = Object.entries(PASSES)
+    await Promise.all(passes.map(([id, source]) => manager.prepareProgram(id, VERTEX_SHADER, source)))
+    return new FluidSim(gl, manager)
   }
 
   // Sizes the grids to the canvas's shape, given in CSS pixels so that a
@@ -101,7 +121,7 @@ export class FluidSim {
     if (this.velocity?.read.width === simWidth && this.velocity.read.height === simHeight) return
 
     const gl = this.gl
-    const [dyeWidth, dyeHeight] = cells(DYE_CELLS)
+    const [dyeWidth, dyeHeight] = cells(Math.min(DYE_CELLS, short * Math.min(window.devicePixelRatio || 1, 2)))
     this.release()
     this.velocity = this.field(simWidth, simHeight, gl.RG16F, gl.RG, gl.LINEAR)
     this.pressure = this.field(simWidth, simHeight, gl.R16F, gl.RED, gl.NEAREST)
@@ -120,16 +140,45 @@ export class FluidSim {
     this.seed()
   }
 
-  // A pointer moved by (dx, dy) to (x, y), all as fractions of the canvas
+  // A pointer moved from one point to another, as fractions of the canvas
   // with y pointing up
-  splat(x: number, y: number, dx: number, dy: number): void {
-    this.splats.push({ x, y, dx, dy, dye: SPLAT_DYE })
+  splat(fromX: number, fromY: number, x: number, y: number): void {
+    this.splats.push({ fromX, fromY, x, y, dye: SPLAT_DYE })
+  }
+
+  // Two jets circling a point, each aimed across the other's path, so that the
+  // fluid moves before anyone has touched it
+  stir(time: number, dt: number, centre: [number, number], reach: [number, number]): void {
+    for (const side of [0, Math.PI]) {
+      const angle = side + time * 0.35
+      const x = centre[0] + reach[0] * Math.cos(angle)
+      const y = centre[1] + reach[1] * Math.sin(angle)
+      const aim = angle + Math.PI - 0.55 + 0.35 * Math.sin(time * 0.9)
+      const push = JET_PUSH * dt
+      this.splats.push({
+        fromX: x,
+        fromY: y,
+        x,
+        y,
+        dye: JET_DYE * dt,
+        push: [push * Math.cos(aim), push * Math.sin(aim)]
+      })
+    }
+  }
+
+  // Runs ahead from the start without drawing, for a stage that opens paused
+  warm(values: ShaderUniforms, centre: [number, number], reach: [number, number]): void {
+    for (let i = 0; i < WARM_STEPS; i++) {
+      this.stir(i * WARM_DT, WARM_DT, centre, reach)
+      this.step(WARM_DT, values)
+    }
   }
 
   // One time step. `values` holds the annotated uniforms by name.
   step(dt: number, values: ShaderUniforms): void {
     const { velocity, dye, pressure, divergence } = this
     if (!velocity || !dye || !pressure || !divergence) return
+    this.untouched = false
     const grid = [velocity.read.width, velocity.read.height]
     const texel = [1 / grid[0], 1 / grid[1]]
     const dyeTexel = [1 / dye.read.width, 1 / dye.read.height]
@@ -143,14 +192,19 @@ export class FluidSim {
 
     // 2. Add force. With no pointer movement the pass still runs once, with
     // nothing to add, for its vorticity term.
-    const splats = this.splats.length ? this.splats : [{ x: 0, y: 0, dx: 0, dy: 0, dye: 0 }]
+    const splats = this.splats.length ? this.splats : [STILL]
     this.splats = []
     splats.forEach((splat, index) => {
-      const shape = { uTarget: 0, uPoint: [splat.x, splat.y], uAspect: grid[0] / grid[1], uRadius: SPLAT_RADIUS }
+      const shape = {
+        uTarget: 0,
+        uFrom: [splat.fromX, splat.fromY],
+        uPoint: [splat.x, splat.y],
+        uAspect: grid[0] / grid[1],
+        uRadius: SPLAT_RADIUS
+      }
       this.pass('fluid-force', velocity.write, [velocity.read], {
         ...values, ...shape, uTexel: texel, uDye: false,
-        // The pointer's velocity in cells per second
-        uPush: [(splat.dx * grid[0]) / dt, (splat.dy * grid[1]) / dt],
+        uPush: splat.push ?? [((splat.x - splat.fromX) * grid[0]) / dt, ((splat.y - splat.fromY) * grid[1]) / dt],
         // The vorticity term is per frame, not per splat
         uDt: index === 0 ? dt : 0
       })
@@ -210,10 +264,13 @@ export class FluidSim {
   }
 
   private seed(): void {
+    this.splats = []
+    this.untouched = true
     for (let i = 0; i < 6; i++) {
       const angle = i * 2.4
-      const [x, y] = [Math.cos(angle), Math.sin(angle)]
-      this.splats.push({ x: 0.5 + 0.22 * x, y: 0.5 + 0.22 * y, dx: -0.012 * y, dy: 0.012 * x, dye: SEED_DYE })
+      const [x, y] = [0.5 + 0.22 * Math.cos(angle), 0.5 + 0.22 * Math.sin(angle)]
+      const [dx, dy] = [-0.012 * Math.sin(angle), 0.012 * Math.cos(angle)]
+      this.splats.push({ fromX: x - dx, fromY: y - dy, x, y, dye: SEED_DYE })
     }
   }
 

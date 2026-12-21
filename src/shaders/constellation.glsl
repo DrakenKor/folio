@@ -1,13 +1,20 @@
-// Constellation
-// Drag the eclipse through the stars.
-uniform float radius; // @slider 0 0.35 0.19
-uniform float drift; // @slider 0 2 0.4
-uniform float links; // @slider 0 1 0.42
+// Constellation: drifting diamonds, the lines
+// between near neighbours, and an eclipse that
+// bends the sky behind it. Drag the eclipse.
+uniform float radius; // @slider 0 1 0.64
+uniform float links; // @slider 0 1 0.45
+uniform float dust; // @slider 0 2 1
 
+// Cells along the short side of the canvas
 const float ROWS = 12.0;
 
+// Turns a small step across the sky into the step
+// it makes on the screen, in pixels
+mat2 lens;
+
 vec2 hash(vec2 cell) {
-  vec3 p = fract(cell.xyx * vec3(0.1031, 0.1030, 0.0973));
+  vec3 p = cell.xyx * vec3(0.1031, 0.1030, 0.0973);
+  p = fract(p);
   p += dot(p, p.yzx + 33.33);
   return fract((p.xx + p.yz) * p.zy);
 }
@@ -15,96 +22,108 @@ vec2 hash(vec2 cell) {
 // Where the diamond that lives in this cell is now
 vec2 home(vec2 cell) {
   vec2 seed = hash(cell);
-  vec2 phase = iTime * drift * (0.5 + seed) + seed * 6.2831;
+  vec2 phase = 0.4 * iTime * (0.5 + seed);
+  phase += 6.2831 * seed;
   return cell + 0.5 + 0.4 * sin(phase);
 }
 
-float diamond(vec2 p, vec2 at, float size, float px) {
-  vec2 d = abs(p - at);
-  return 1.0 - smoothstep(size - px, size + px, d.x + d.y);
+float diamond(vec2 p, vec2 at, float size) {
+  vec2 d = abs(lens * (p - at));
+  float gap = d.x + d.y - size;
+  return 1.0 - smoothstep(-1.0, 1.0, gap);
 }
 
-// A thin line from a to b that fades as they move apart
-float link(vec2 p, vec2 a, vec2 b, float px) {
+// A thin line from a to b, fading as they part
+float link(vec2 p, vec2 a, vec2 b) {
   vec2 pa = p - a, ba = b - a;
-  float along = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
-  float gap = length(pa - ba * along);
+  float along = dot(pa, ba) / dot(ba, ba);
+  vec2 off = pa - ba * clamp(along, 0.0, 1.0);
+  float gap = length(lens * off);
   float near = 1.0 - smoothstep(0.5, 1.1, length(ba));
-  return near * (1.0 - smoothstep(0.0, 1.5 * px, gap));
+  return near * (1.0 - smoothstep(0.2, 1.4, gap));
 }
 
-// Dust in a second, slower layer
-float dust(vec2 p, float px) {
-  vec2 seed = hash(floor(p));
-  vec2 d = fract(p) - 0.13 - 0.74 * seed;
-  float shine = hash(floor(p) + 0.5).y;
-  float blur = 1.0 + 55.0 * px * px;
-  return shine * shine * exp(-180.0 * dot(d, d) / blur) / blur;
+// One star to a cell: most faint, a few bright
+float stars(vec2 p, float scale) {
+  vec2 cell = floor(p);
+  vec2 at = 0.2 + 0.6 * hash(cell);
+  vec2 d = lens * (fract(p) - at) / scale;
+  float shine = pow(hash(cell + 0.5).y, 4.0);
+  float size = 0.6 + 0.8 * shine;
+  return shine * exp(-dot(d, d) / (size * size));
 }
 
-// Each winding strand catches light on a different arc.
+// Sixteen strands of light wound round the disc
 float corona(vec2 dir, float gap, float time) {
   float light = 0.0;
   for (int i = 0; i < 16; i++) {
     float n = float(i);
-    float phase = n * 2.4 + time * (0.25 + n * 0.02);
-    float arc = dot(dir, vec2(cos(phase), sin(phase)));
-    float wave = sin(arc * 4.0 + phase + gap * 5.0);
-    float d = gap - (0.03 + n * 0.015) * (1.1 + wave);
-    light += (0.5 + 0.5 * arc) / (1.0 + 260.0 * abs(d));
+    float turn = n * 2.4 + time * (0.25 + n * 0.02);
+    vec2 side = vec2(cos(turn), sin(turn));
+    float arc = dot(dir, side);
+    float wave = sin(arc * 4.0 + turn + gap * 5.0);
+    float at = (0.03 + n * 0.015) * (1.1 + wave);
+    float lit = 0.5 + 0.5 * arc;
+    light += lit / (1.0 + 260.0 * abs(gap - at));
   }
-  float flare = 0.55 + 0.45 * sin(time + 3.0 * dir.y + dir.x);
-  return light * 0.55 + (0.45 + flare) / (1.0 + 55.0 * abs(gap));
+  float flare = sin(time + 3.0 * dir.y + dir.x);
+  flare = 1.0 + 0.45 * flare;
+  return 0.55 * light + flare / (1.0 + 55.0 * gap);
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
   vec2 size = iResolution.xy;
-  float unit = min(size.x, size.y);
-  float time = iTime * drift;
-  // Leave room for the editor and controls on wide screens.
-  float wide = smoothstep(0.6, 0.95, size.x / size.y);
-  vec2 center = size * vec2(0.5 + 0.05 * wide, 0.5);
-  float disc = radius * mix(1.0, min(1.0, 0.65 * size.x / unit), wide);
-  if (iMouse.z > 0.0) center = iMouse.xy;
+  float cell = min(size.x, size.y) / ROWS;
+  float time = 0.4 * iTime;
+  float disc = radius * iFocus.z;
+  vec2 center = iFocus.xy;
+  if (iMouse.xy != vec2(0.0)) center = iMouse.xy;
 
-  vec2 delta = (fragCoord - center) / unit;
-  float r = max(length(delta), 0.0001);
+  vec2 delta = fragCoord - center;
+  float r = max(length(delta), 0.001);
   vec2 dir = delta / r;
-  float edge = r - disc;
-  if (edge < -2.0 / unit) {
-    fragColor = vec4(0.0, 0.0, 0.0, 1.0);
-    return;
-  }
-  float gap = edge / max(disc, 0.001);
+  fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+  if (r < disc - 1.0) return;
 
-  // Bend starlight around the dark disc.
-  float pull = disc * disc / r;
-  vec2 sky = fragCoord / unit - dir * pull;
-  float stars = dust(sky * 38.0 - time * 0.5, 38.0 / unit);
-  stars += dust(sky * 94.0 - time, 94.0 / unit);
-  float px = ROWS / unit;
-  vec2 p = sky * ROWS;
+  // Bend the sky round the disc. Places move, but a
+  // star stays a point until it is close to the rim.
+  float pull = disc * disc / (r * r);
+  vec2 p = (fragCoord - delta * pull) / cell;
+  vec2 side = vec2(-dir.y, dir.x);
+  float thin = cell / (1.0 + pull);
+  float wide = cell / max(1.0 - pull, 0.12);
+  lens = thin * outerProduct(dir, dir)
+    + wide * outerProduct(side, side);
+
+  float light = stars(p * 3.0 - time * 0.5, 3.0);
+  light += 0.8 * stars(p * 6.5 - time, 6.5);
+  light *= dust;
+
+  // The nine nearest diamonds, then their links
   p.y -= time;
-
-  vec2 cell = floor(p);
+  vec2 here = floor(p);
   vec2 at[9];
   for (int i = 0; i < 9; i++) {
-    at[i] = home(cell + vec2(i % 3, i / 3) - 1.0);
+    vec2 id = here + vec2(i % 3, i / 3) - 1.0;
+    at[i] = home(id);
+    float big = mix(0.012, 0.055, hash(id + 0.5).x);
+    light += diamond(p, at[i], max(big * cell, 1.2));
   }
-
-  float lines = 0.0, diamonds = 0.0;
+  float lines = 0.0;
   for (int i = 0; i < 9; i++) {
-    if (i != 4) lines += link(p, at[4], at[i], px);
-    vec2 id = cell + vec2(i % 3, i / 3) - 1.0;
-    float size = mix(0.012, 0.055, hash(id + 0.5).x);
-    diamonds += diamond(p, at[i], size, px);
+    if (i != 4) lines += link(p, at[4], at[i]);
   }
-  lines += link(p, at[1], at[3], px) + link(p, at[1], at[5], px);
-  lines += link(p, at[7], at[3], px) + link(p, at[7], at[5], px);
+  lines += link(p, at[1], at[3]);
+  lines += link(p, at[1], at[5]);
+  lines += link(p, at[7], at[3]);
+  lines += link(p, at[7], at[5]);
+  light += links * lines;
 
-  float field = diamonds + links * lines + 0.65 * stars;
-  float rim = corona(dir, gap, time) * smoothstep(0.0, 0.04, radius);
-  float light = field * smoothstep(0.0, 0.08, gap) + rim;
-  light *= smoothstep(-2.0 / unit, 0.0, edge);
-  fragColor = vec4(vec3(light), 1.0);
+  if (disc > 1.0) {
+    float gap = max(r - disc, 0.0) / disc;
+    light *= smoothstep(0.0, 0.08, gap);
+    light += corona(dir, gap, time);
+  }
+  light *= smoothstep(-1.0, 1.0, r - disc);
+  fragColor.rgb = vec3(light);
 }

@@ -1,118 +1,45 @@
 'use client'
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Poster, Stage, useDemoShell, useShortcut } from '@/components/demo/DemoShell'
-import { Ledger, LedgerRow } from '@/components/demo/Ledger'
-import { Notes, NotesSection, NotesSource } from '@/components/demo/Notes'
 import { Rail, useIsPhone } from '@/components/demo/Rail'
 import { Actions, Button, Segmented, Select, Slider, Toggle } from '@/components/demo/controls'
 import { useStage } from '@/hooks/useStage'
 import { sourceUrl } from '@/lib/demos'
-import { ShaderManager } from '@/lib/shader-management/ShaderManager'
 import {
   SHARE_LIMIT,
   ShaderControl,
   ShaderError,
-  VERTEX_SHADER,
+  bakeControls,
   decodeShare,
   encodeShare,
-  parseControls,
-  translateErrors,
-  wrapSource
+  parseControls
 } from '@/lib/shader-source'
-import city from '@/shaders/city.glsl'
-import constellation from '@/shaders/constellation.glsl'
-import fluidDisplay from '@/shaders/fluid-display.glsl'
-import helloSphere from '@/shaders/hello-sphere.glsl'
-import ink from '@/shaders/ink.glsl'
-import mandelbulb from '@/shaders/mandelbulb.glsl'
-import waves from '@/shaders/waves.glsl'
-import { Editor } from './Editor'
+import { Editor, EditorHandle } from './Editor'
 import { FLUID_CONTROL_SOURCE, FluidSim } from './FluidSim'
+import { Compiled, Readouts } from './Readouts'
+import { ShaderNotes } from './ShaderNotes'
+import { ShaderPlayer } from './ShaderPlayer'
+import { TimeControl } from './TimeControl'
+import { ClearSpace, useClearSpace } from './clearSpace'
+import type { GpuTimer } from './gpuTimer'
+import { FLUID, PRESETS } from './presets'
 import './shader.css'
 
-interface Preset {
-  id: string
-  name: string
-  // One line, read out as the canvas's label
-  description: string
-  source: string
-  file: string
-}
+// Two more places in the list: a source that came in a link, and the visitor's
+const LINKED = 'linked'
+const OWN = 'own'
 
-const PRESETS: Preset[] = [
-  {
-    id: 'constellation',
-    name: 'Constellation',
-    description: 'Drifting diamonds linked by fine lines. Drag the eclipse to bend the stars around it.',
-    source: constellation,
-    file: 'src/shaders/constellation.glsl'
-  },
-  {
-    id: 'hello-sphere',
-    name: 'Hello sphere',
-    description: 'One sphere with a light circling it. The shortest shader here, and the one to start changing.',
-    source: helloSphere,
-    file: 'src/shaders/hello-sphere.glsl'
-  },
-  {
-    id: 'mandelbulb',
-    name: 'Mandelbulb',
-    description: 'A bone-coloured fractal solid with copper in its creases, slowly changing shape. Drag to orbit it.',
-    source: mandelbulb,
-    file: 'src/shaders/mandelbulb.glsl'
-  },
-  {
-    id: 'city',
-    name: 'City',
-    description: 'Pale towers on a dark plain, lit from low on one side and fading into haze. Drag to orbit.',
-    source: city,
-    file: 'src/shaders/city.glsl'
-  },
-  {
-    id: 'waves',
-    name: 'Waves',
-    description: 'Ripples spreading from three points and crossing. Press to move two of the points.',
-    source: waves,
-    file: 'src/shaders/waves.glsl'
-  },
-  {
-    id: 'ink',
-    name: 'Ink',
-    description: 'Marbled ink with a sheen of colour, whirling around the pointer. A drawing of a liquid, not a simulation.',
-    source: ink,
-    file: 'src/shaders/ink.glsl'
-  },
-  {
-    id: 'fluid',
-    name: 'Fluid',
-    description: 'Pale dye in a simulated fluid. Move the pointer through it to stir.',
-    source: fluidDisplay,
-    file: 'src/shaders/fluid-display.glsl'
-  }
-]
-
-const FLUID = 'fluid'
-const PROGRAM = 'main'
 const COMPILE_QUIET_MS = 150
-const ENTRANCE_MS = 600
+const ENTRANCE_MS = 700
+// The old picture fades out in this time, and the new one in over the shell's
+const FADE_MS = 120
+const COPIED_MS = 2000
 // The frame a visitor who asked for less motion starts on, in seconds
 const STILL_TIME = 2
-// Past this gap a pointer has been away, and its last position says nothing
-const TRAIL_MS = 100
 
 type Value = number | boolean | number[]
-type Compile = { ok: true; ms: number } | { ok: false; errors: ShaderError[] }
-
-const build = (manager: ShaderManager, source: string): Compile => {
-  const started = performance.now()
-  try {
-    manager.createProgram(PROGRAM, VERTEX_SHADER, wrapSource(source))
-    return { ok: true, ms: performance.now() - started }
-  } catch (error) {
-    return { ok: false, errors: translateErrors(error instanceof Error ? error.message : String(error), source) }
-  }
-}
+type Values = Record<string, Value>
 
 // A stored value survives an edit to its annotation only if it still fits
 const resolve = (control: ShaderControl, stored: Value | undefined): Value => {
@@ -123,14 +50,25 @@ const resolve = (control: ShaderControl, stored: Value | undefined): Value => {
   return Array.isArray(stored) ? stored : control.default
 }
 
+const controlsOf = (source: string, fluid: boolean) =>
+  parseControls(fluid ? `${FLUID_CONTROL_SOURCE}\n${source}` : source)
+
+const resolveAll = (controls: ShaderControl[], values: Values): Values =>
+  Object.fromEntries(controls.map(control => [control.name, resolve(control, values[control.name])]))
+
 // dyeFade → "Dye fade"
 const labelFor = (name: string) => {
   const words = name.replace(/_/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').trim().toLowerCase()
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-// About a hundred steps across the range, on a power of ten
-const stepFor = (min: number, max: number) => Math.max(0.0001, 10 ** Math.floor(Math.log10((max - min) / 100)))
+// About a hundred steps across the range, on a power of ten, and fine enough
+// to land on the numbers the annotation gives
+const stepFor = ({ min, max, default: start }: { min: number; max: number; default: number }) => {
+  const places = [min, max, start].map(value => String(value).split('.')[1]?.length ?? 0)
+  const exponent = Math.min(Math.round(Math.log10((max - min) / 100)), -Math.max(...places))
+  return Number(`1e${Math.max(-4, exponent)}`)
+}
 
 const toHex = (rgb: number[]) =>
   `#${rgb.map(channel => Math.round(Math.min(1, Math.max(0, channel)) * 255).toString(16).padStart(2, '0')).join('')}`
@@ -139,278 +77,303 @@ const fromHex = (hex: string) => [1, 3, 5].map(at => parseInt(hex.slice(at, at +
 
 const kilobytes = (length: number) => `${(length / 1024).toFixed(1)} KB`
 
+const linkIn = (hash: string) => /^#s=(.+)/.exec(hash)?.[1]
+
+const wait = (ms: number) => new Promise(done => setTimeout(done, ms))
+
 export function ShaderPlayground() {
-  const { isReady, paused, setPaused, setBoot, reducedMotion } = useDemoShell()
+  const { isReady, paused, setPaused, setBoot, reducedMotion, chromeHidden } = useDemoShell()
   const phone = useIsPhone()
   const panelId = useId()
   const hintId = useId()
 
   // null until the context has been asked for
   const [support, setSupport] = useState<{ webgl2: boolean; fluid: boolean } | null>(null)
-  const [presetId, setPresetId] = useState(PRESETS[0].id)
+  const [choice, setChoice] = useState(PRESETS[0].id)
   const [source, setSource] = useState(PRESETS[0].source)
+  const [linked, setLinked] = useState<string | null>(null)
+  // The last edited source, and where it was edited from
+  const [own, setOwn] = useState<{ source: string; from: string } | null>(null)
   // The last source that compiled: the one on the canvas
-  const [compiled, setCompiled] = useState(PRESETS[0].source)
-  const [compile, setCompile] = useState<Compile | null>(null)
-  const [values, setValues] = useState<Record<string, Value>>({})
+  const [playing, setPlaying] = useState({ source: PRESETS[0].source, fluid: false })
+  const [compiled, setCompiled] = useState<Compiled>(null)
+  const [errors, setErrors] = useState<ShaderError[]>([])
+  const [values, setValues] = useState<Values>({})
+  const [speed, setSpeed] = useState(1)
+  const [timeSet, setTimeSet] = useState(0)
+  const [switching, setSwitching] = useState(false)
   const [editorOpen, setEditorOpen] = useState(true)
-  // How much of the source the entrance has written, 0 to 1; null once done
-  const [typed, setTyped] = useState<number | null>(0)
-  const [time, setTime] = useState(0)
+  const [entered, setEntered] = useState(false)
+  // Beside the list: something happened that the visitor did not ask for
+  const [notice, setNotice] = useState('')
+  // Beside Copy link
   const [note, setNote] = useState('')
+  const [copied, setCopied] = useState(false)
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const glRef = useRef<WebGL2RenderingContext | null>(null)
-  const managerRef = useRef<ShaderManager | null>(null)
-  const fluidRef = useRef<FluidSim | null>(null)
-  const fluidOn = useRef(false)
+  const playerRef = useRef<ShaderPlayer | null>(null)
+  const timerRef = useRef<GpuTimer | null>(null)
+  const secondsRef = useRef(0)
+  const editorRef = useRef<EditorHandle | null>(null)
   const shown = useRef(false)
-  const entered = useRef(false)
-  // Shadertoy's iMouse: xy while pressed, zw where the press began
-  const mouse = useRef([0, 0, 0, 0])
-  const trail = useRef(new Map<number, { x: number; y: number; at: number }>())
-  const frameBase = useRef(0)
+  const turn = useRef(0)
+  const restored = useRef(() => {})
+  const spaceRef = useRef<ClearSpace | null>(null)
   const quiet = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const unmark = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
-  const preset = PRESETS.find(item => item.id === presetId) ?? PRESETS[0]
-  const isFluid = presetId === FLUID
-  const edited = source !== preset.source
-  const entering = typed !== null && !reducedMotion
-  const errors = compile && !compile.ok ? compile.errors : null
+  const preset = PRESETS.find(item => item.id === choice)
+  const isFluid = choice === FLUID
+  const base = choice === OWN ? (own?.from ?? PRESETS[0].id) : choice
 
-  const controls = useMemo(
-    () => parseControls(isFluid ? `${FLUID_CONTROL_SOURCE}\n${compiled}` : compiled),
-    [isFluid, compiled]
-  )
-  const params = useMemo(
-    () => Object.fromEntries(controls.map(control => [control.name, resolve(control, values[control.name])])),
-    [controls, values]
-  )
-  const paramsRef = useRef(params)
-  const compiledRef = useRef(compiled)
+  const controls = useMemo(() => controlsOf(playing.source, playing.fluid), [playing])
+  const params = useMemo(() => resolveAll(controls, values), [controls, values])
+  const valuesRef = useRef(values)
 
   const stage = useStage({
-    onFrame: ({ time: seconds, dt, frame, width, height, cssWidth, cssHeight }) => {
-      const gl = glRef.current
-      const manager = managerRef.current
-      if (!gl || !manager || !manager.hasProgram(PROGRAM)) return
-      const fluid = fluidOn.current ? fluidRef.current : null
-      if (fluid) {
-        fluid.resize(cssWidth, cssHeight)
-        if (dt > 0) fluid.step(dt, paramsRef.current)
-        fluid.bind()
-      }
-      const now = new Date()
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null)
-      gl.viewport(0, 0, width, height)
-      manager.useProgram(PROGRAM)
-      manager.setUniforms(PROGRAM, {
-        ...paramsRef.current,
-        ...(fluid ? { dye: 0, velocity: 1 } : null),
-        iResolution: [width, height, 1],
-        iTime: seconds,
-        iTimeDelta: dt,
-        iFrameRate: dt > 0 ? 1 / dt : 60,
-        iFrame: frame - frameBase.current,
-        iMouse: mouse.current,
-        iDate: [
-          now.getFullYear(),
-          now.getMonth(),
-          now.getDate(),
-          now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds()
-        ]
-      })
-      gl.drawArrays(gl.TRIANGLES, 0, 3)
-      if (!shown.current) {
-        shown.current = true
-        stage.ready()
-      }
+    onFrame: frame => {
+      const player = playerRef.current
+      if (!player) return
+      const drawn = player.draw(frame)
+      secondsRef.current = player.seconds
+      if (!drawn || shown.current) return
+      shown.current = true
+      stage.ready()
     },
     onInput: input => {
-      if (input.type === 'wheel' || input.type === 'pinch') return
-      const { cssWidth, cssHeight, ratio } = stage.sizeRef.current
-      const { pointer } = input
-      const x = pointer.x * ratio
-      const y = (cssHeight - pointer.y) * ratio
-      if (input.type === 'down') mouse.current = [x, y, x, y]
-      else if (input.type === 'move' && pointer.down) mouse.current = [x, y, mouse.current[2], mouse.current[3]]
-      else if (input.type === 'up') {
-        const [lastX, lastY, startX, startY] = mouse.current
-        mouse.current = [lastX, lastY, -Math.abs(startX), -Math.abs(startY)]
-      }
-
-      // The fluid is stirred by any movement, pressed or not
-      const fluid = fluidOn.current ? fluidRef.current : null
-      if (fluid && stage.running) {
-        const before = trail.current.get(pointer.id)
-        const at = input.event.timeStamp
-        if (input.type === 'move' && before && at - before.at < TRAIL_MS) {
-          fluid.splat(
-            pointer.x / cssWidth,
-            1 - pointer.y / cssHeight,
-            (pointer.x - before.x) / cssWidth,
-            (before.y - pointer.y) / cssHeight
-          )
-        }
-        if (input.type === 'up' && pointer.type !== 'mouse') trail.current.delete(pointer.id)
-        else trail.current.set(pointer.id, { x: pointer.x, y: pointer.y, at })
-      }
+      playerRef.current?.input(input, stage.sizeRef.current)
       if (!stage.running) stage.redraw()
     },
-    onContextRestored: () => {
-      // Everything the old context held is gone: compile again
-      const gl = glRef.current
-      if (!gl) return
-      const manager = new ShaderManager(gl)
-      managerRef.current = manager
-      build(manager, compiledRef.current)
-      fluidRef.current = fluidOn.current ? new FluidSim(gl, manager) : null
-    }
+    onContextRestored: () => restored.current()
   })
-  const { redraw, clock } = stage
+  const { redraw, setScale, running } = stage
+
+  useClearSpace(canvasRef, { phone, chromeHidden }, space => {
+    playerRef.current?.centre(space)
+    spaceRef.current = space
+    if (!running) redraw()
+  })
 
   // A control that moves while paused still changes the picture
   useEffect(() => {
-    paramsRef.current = params
-    compiledRef.current = compiled
-    redraw()
-  }, [params, compiled, redraw])
+    valuesRef.current = values
+    const player = playerRef.current
+    if (!player) return
+    player.values = params
+    player.speed = speed
+    player.still = !running
+    if (!running) redraw()
+  }, [values, params, speed, running, redraw])
 
-  // The one context, the first program, and a shared link if there is one
+  // Compiles a source and reports on it. The last good one runs until it is done.
+  const play = useCallback(
+    async (player: ShaderPlayer, text: string, fluid: boolean, from?: number): Promise<Compiled> => {
+      const fresh = from !== undefined
+      const outcome = await player.load({
+        source: text,
+        fluid,
+        from,
+        values: () => resolveAll(controlsOf(text, fluid), fresh ? {} : valuesRef.current)
+      })
+      if (outcome.state === 'overtaken') return null
+      setErrors(outcome.state === 'failed' ? outcome.errors : [])
+      setCompiled(outcome)
+      if (outcome.state === 'ok') {
+        setPlaying({ source: text, fluid })
+        if (fresh) setValues({})
+      }
+      redraw()
+      return outcome
+    },
+    [redraw]
+  )
+
+  // Puts a shader from the list in the editor and on the canvas, from its start
+  const open = useCallback(
+    async (id: string, text: string) => {
+      const player = playerRef.current
+      if (!player) return
+      const current = ++turn.current
+      const still = player.still
+      clearTimeout(quiet.current)
+      setChoice(id)
+      setSource(text)
+      setNotice('')
+      setNote('')
+      setCopied(false)
+      // The last frame stays up while it fades, so the change is not a cut
+      const fade = shown.current && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      player.held = fade
+      setSwitching(fade)
+      const [result] = await Promise.all([
+        play(player, text, id === FLUID, still ? STILL_TIME : 0),
+        fade ? wait(FADE_MS) : null
+      ])
+      if (current !== turn.current) return
+      player.held = false
+      setSwitching(false)
+      setTimeSet(count => count + 1)
+      redraw()
+      if (id === FLUID && result?.state === 'failed') setSupport({ webgl2: true, fluid: false })
+    },
+    [play, redraw]
+  )
+
+  const choose = (id: string) => {
+    const text =
+      id === OWN ? own?.source : id === LINKED ? linked : PRESETS.find(item => item.id === id)?.source
+    if (text === undefined || text === null) return
+    // The address would otherwise go on naming a shader that is not shown
+    if (linkIn(window.location.hash)) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    }
+    open(id, text)
+  }
+
+  useEffect(() => {
+    restored.current = () => {
+      const player = playerRef.current
+      if (!player) return
+      player.revive()
+      timerRef.current = player.timer
+      if (preset) {
+        play(player, playing.source, playing.fluid)
+        return
+      }
+      // It may have been that shader that was too much: a loop that never ends
+      // would take the context away again
+      choose(PRESETS[0].id)
+      setNotice(
+        `The graphics card gave up on that shader, so this is ${PRESETS[0].name}. The other is still in the list.`
+      )
+    }
+  })
+
+  // The one context, and the first program: a shared link's, if there is one
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
     let cancelled = false
+
+    const openLink = async (encoded: string, first: boolean) => {
+      const player = playerRef.current
+      const text = await decodeShare(encoded).catch(() => null)
+      if (cancelled || !player) return
+      if (text === null) {
+        if (first) await play(player, PRESETS[0].source, false)
+        setNotice(`That link could not be read${first ? ', so this is Constellation' : ''}.`)
+        return
+      }
+      const match = PRESETS.find(item => item.id !== FLUID && item.source === text)
+      if (!match) setLinked(text)
+      if (!first) return open(match?.id ?? LINKED, text)
+      setChoice(match?.id ?? LINKED)
+      setSource(text)
+      const result = await play(player, text, false)
+      // A shared shader that does not compile still needs something to run
+      if (!cancelled && result?.state === 'failed') {
+        await player.load({
+          source: PRESETS[0].source,
+          fluid: false,
+          values: () => resolveAll(controlsOf(PRESETS[0].source, false), {})
+        })
+        redraw()
+      }
+    }
+
     const boot = async () => {
       setBoot('Compiling the shader')
-      const encoded = /^#s=(.+)/.exec(window.location.hash)?.[1]
-      const shared = encoded ? await decodeShare(encoded).catch(() => null) : await null
-      if (cancelled) return
-
-      const gl = glRef.current ?? canvas.getContext('webgl2', { alpha: false, antialias: false })
+      const gl = canvas.getContext('webgl2', { alpha: false, antialias: false })
       if (!gl) {
         setSupport({ webgl2: false, fluid: false })
         return
       }
-      glRef.current = gl
-      const manager = new ShaderManager(gl)
-      managerRef.current = manager
-
-      const first = shared ?? PRESETS[0].source
-      const result = build(manager, first)
-      // A shared shader that does not compile still needs something to run
-      if (result.ok) setCompiled(first)
-      else build(manager, PRESETS[0].source)
-      if (shared !== null) {
-        const match = PRESETS.find(item => item.id !== FLUID && item.source === shared)
-        if (match) setPresetId(match.id)
-        setSource(shared)
-      } else if (encoded) {
-        setNote('That link could not be read, so this is the default shader.')
-      }
-      setCompile(result)
-      setSupport({ webgl2: true, fluid: FluidSim.supported(gl) })
+      const player = new ShaderPlayer(gl)
+      playerRef.current = player
+      timerRef.current = player.timer
+      if (spaceRef.current) player.centre(spaceRef.current)
       // Read from the browser: the shell's own flag is not settled this early
-      const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      clock.current.time = still ? STILL_TIME : 0
-      setTime(clock.current.time)
-      redraw()
+      player.still = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      player.seconds = player.still ? STILL_TIME : 0
+      const encoded = linkIn(window.location.hash)
+      if (encoded) await openLink(encoded, true)
+      else await play(player, PRESETS[0].source, false)
+      if (!cancelled) setSupport({ webgl2: true, fluid: FluidSim.supported(gl) })
     }
     boot()
+
+    const onHash = () => {
+      const encoded = linkIn(window.location.hash)
+      if (encoded) openLink(encoded, false)
+    }
+    window.addEventListener('hashchange', onHash)
     return () => {
       cancelled = true
+      window.removeEventListener('hashchange', onHash)
       clearTimeout(quiet.current)
-      fluidRef.current?.dispose()
-      fluidRef.current = null
-      managerRef.current?.dispose()
-      managerRef.current = null
+      clearTimeout(unmark.current)
+      playerRef.current?.dispose()
+      playerRef.current = null
     }
-  }, [clock, redraw, setBoot])
+  }, [open, play, redraw, setBoot])
 
   // The entrance: once the canvas is up, the source writes itself in
   useEffect(() => {
-    if (!isReady || reducedMotion || entered.current) return
-    const started = performance.now()
-    let raf = requestAnimationFrame(function write(now) {
-      const progress = Math.min(1, (now - started) / ENTRANCE_MS)
-      if (progress < 1) {
-        setTyped(progress)
-        raf = requestAnimationFrame(write)
-      } else {
-        entered.current = true
-        setTyped(null)
-      }
-    })
-    return () => cancelAnimationFrame(raf)
-  }, [isReady, reducedMotion])
+    if (!isReady) return
+    const timer = setTimeout(() => setEntered(true), ENTRANCE_MS)
+    return () => clearTimeout(timer)
+  }, [isReady])
 
-  // The Time readout, four times a second
-  useEffect(() => {
-    const sync = () => setTime(clock.current.time)
-    if (!stage.running) {
-      const once = setTimeout(sync)
-      return () => clearTimeout(once)
-    }
-    const timer = setInterval(sync, 250)
-    return () => clearInterval(timer)
-  }, [stage.running, clock])
-
-  useShortcut('E', 'Hide or show the editor', () => setEditorOpen(open => !open))
-
-  const run = (text: string) => {
-    clearTimeout(quiet.current)
-    const manager = managerRef.current
-    if (!manager) return
-    const result = build(manager, text)
-    setCompile(result)
-    if (result.ok) setCompiled(text)
-    redraw()
-  }
+  const compile = useCallback(
+    (text: string) => {
+      clearTimeout(quiet.current)
+      if (playerRef.current) play(playerRef.current, text, false)
+    },
+    [play]
+  )
 
   const edit = (text: string) => {
+    const original = base === LINKED ? linked : PRESETS.find(item => item.id === base)?.source
     setSource(text)
+    setNotice('')
     setNote('')
+    setCopied(false)
+    // Edited back to what it was, it is that shader again
+    setChoice(text === original ? base : OWN)
+    if (text !== original) setOwn({ source: text, from: base })
     clearTimeout(quiet.current)
-    quiet.current = setTimeout(() => run(text), COMPILE_QUIET_MS)
+    quiet.current = setTimeout(() => compile(text), COMPILE_QUIET_MS)
   }
 
-  const choose = (id: string) => {
-    const next = PRESETS.find(item => item.id === id)
-    const gl = glRef.current
-    const manager = managerRef.current
-    if (!next || !gl || !manager) return
-    if (id === FLUID) {
-      try {
-        fluidRef.current ??= new FluidSim(gl, manager)
-      } catch {
-        setSupport({ webgl2: true, fluid: false })
-        return
-      }
-    }
-    fluidOn.current = id === FLUID
-    mouse.current = [0, 0, 0, 0]
-    trail.current.clear()
-    setPresetId(id)
-    setSource(next.source)
-    setValues({})
-    setNote('')
-    run(next.source)
+  const available = useMemo(() => PRESETS.filter(item => item.id !== FLUID || support?.fluid), [support?.fluid])
+
+  const reset = () => {
+    setSpeed(1)
+    setScale(null)
+    choose(base)
   }
 
-  const scrub = (seconds: number) => {
-    clock.current.time = seconds
-    setTime(seconds)
+  const next = () => {
+    const at = available.findIndex(item => item.id === base)
+    choose(available[(at + 1) % available.length].id)
+  }
+
+  const seek = (seconds: number, restart: boolean) => {
+    const player = playerRef.current
+    if (!player) return
+    if (restart) player.restart(seconds)
+    else player.seconds = seconds
+    secondsRef.current = seconds
     redraw()
   }
 
-  const restart = () => {
-    frameBase.current = clock.current.frame
-    fluidRef.current?.reset()
-    scrub(0)
-  }
+  useShortcut('E', 'Hide or show the editor', () => setEditorOpen(shown => !shown))
+  useShortcut('N', 'Next shader', next)
+  useShortcut('R', 'Reset', reset)
 
   const copyLink = async () => {
-    const encoded = await encodeShare(source)
+    // The link opens on the picture as it is, so it takes the controls too
+    const encoded = await encodeShare(bakeControls(source, values))
     if (encoded.length > SHARE_LIMIT) {
       setNote(
         `Too long to share. A link holds ${kilobytes(SHARE_LIMIT)} of compressed source and this shader needs ${kilobytes(encoded.length)}.`
@@ -420,13 +383,14 @@ export function ShaderPlayground() {
     window.history.replaceState(null, '', `#s=${encoded}`)
     try {
       await navigator.clipboard.writeText(window.location.href)
-      setNote('Link copied.')
+      setNote('')
+      setCopied(true)
+      clearTimeout(unmark.current)
+      unmark.current = setTimeout(() => setCopied(false), COPIED_MS)
     } catch {
       setNote('The link is in the address bar. Copy it from there.')
     }
   }
-
-  const available = PRESETS.filter(item => item.id !== FLUID || support?.fluid)
 
   if (support && !support.webgl2) {
     return (
@@ -435,7 +399,7 @@ export function ShaderPlayground() {
           <Poster
             action={
               <div className="shader-poster-source">
-                <Editor value={constellation} label="Source of the Constellation shader" readOnly />
+                <Editor value={PRESETS[0].source} label="Source of the Constellation shader" readOnly />
               </div>
             }>
             This browser has no WebGL2, so the shaders cannot run here. This is the source of the first one.
@@ -449,33 +413,42 @@ export function ShaderPlayground() {
   const editor = (
     <>
       <Editor
-        value={entering ? source.slice(0, Math.floor((typed ?? 0) * source.length)) : source}
+        ref={editorRef}
+        value={source}
         label="Shader source"
         describedBy={hintId}
-        readOnly={isFluid || entering}
-        errorLines={errors?.flatMap(error => (error.line ? [error.line] : []))}
+        readOnly={isFluid}
+        entering={isReady && !entered}
+        errorLines={errors.flatMap(error => (error.line ? [error.line] : [])).join()}
         onChange={edit}
-        onCompile={() => run(source)}
+        onCompile={() => compile(source)}
       />
       <div className="shader-status">
         <div aria-live="polite">
-          {errors?.slice(0, 3).map((error, index) => (
+          {errors.slice(0, 3).map((error, index) => (
             <p key={index} data-signal="change">
-              {error.line ? `Line ${error.line}: ` : 'Error: '}
-              {error.message}
+              {error.line ? (
+                <button type="button" onClick={() => editorRef.current?.reveal(error.line ?? 1)}>
+                  Line {error.line}
+                </button>
+              ) : (
+                'Error'
+              )}
+              : {error.message}
             </p>
           ))}
+          {errors.length > 3 && <p>And {errors.length - 3} more.</p>}
         </div>
         {isFluid ? (
           <p id={hintId}>
-            The solver is seven passes. This is the last, and it is read-only.{' '}
+            The last of the solver&rsquo;s seven passes, to read but not to change.{' '}
             <a href={sourceUrl('src/components/demo/shader/FluidSim.ts')} target="_blank" rel="noreferrer">
               Read the solver
             </a>
           </p>
         ) : (
-          <p id={hintId} className="shader-hint">
-            Tab indents. Escape, then Tab, leaves the editor.
+          <p id={hintId} className="shader-hint" hidden={errors.length > 0}>
+            Compiles as you type. Escape, then Tab, leaves the editor.
           </p>
         )}
       </div>
@@ -486,17 +459,24 @@ export function ShaderPlayground() {
     <>
       <Select
         label="Shader"
-        value={edited ? 'yours' : presetId}
+        value={choice}
         onChange={choose}
         options={[
           ...available.map(item => ({ value: item.id, label: item.name })),
-          ...(edited ? [{ value: 'yours', label: 'Yours' }] : [])
+          ...(linked === null ? [] : [{ value: LINKED, label: 'From a link' }]),
+          ...(own === null ? [] : [{ value: OWN, label: 'Yours' }])
         ]}
       />
+      <p className="shader-note" role="status">
+        {notice}
+      </p>
       {controls.map(control => {
         const label = labelFor(control.name)
         const value = params[control.name]
-        const set = (next: Value) => setValues(current => ({ ...current, [control.name]: next }))
+        const set = (next: Value) => {
+          setCopied(false)
+          setValues(current => ({ ...current, [control.name]: next }))
+        }
         if (control.kind === 'slider') {
           return (
             <Slider
@@ -505,7 +485,7 @@ export function ShaderPlayground() {
               value={value as number}
               min={control.min}
               max={control.max}
-              step={stepFor(control.min, control.max)}
+              step={stepFor(control)}
               defaultValue={control.default}
               onChange={set}
             />
@@ -514,75 +494,83 @@ export function ShaderPlayground() {
         if (control.kind === 'toggle') {
           return <Toggle key={control.name} label={label} checked={value as boolean} onChange={set} />
         }
+        const hex = toHex(value as number[])
         return (
           <label key={control.name} className="shader-color">
             <span>{label}</span>
-            <input type="color" value={toHex(value as number[])} onChange={event => set(fromHex(event.target.value))} />
+            <output>{hex}</output>
+            <input type="color" value={hex} onChange={event => set(fromHex(event.target.value))} />
           </label>
         )
       })}
-      {paused && !isFluid ? (
+      <div className="shader-transport">
         <Slider
-          label="Time"
-          value={Math.round(time * 10) / 10}
-          min={0}
-          max={Math.max(60, Math.ceil(time))}
+          label="Playback"
+          value={speed}
+          min={0.1}
+          max={2}
           step={0.1}
-          format={seconds => `${seconds.toFixed(1)} s`}
-          onChange={scrub}
+          defaultValue={1}
+          format={value => `${Number(value.toFixed(1))}x`}
+          onChange={setSpeed}
         />
-      ) : (
-        <div className="demo-field shader-readout">
-          <div className="demo-field-head">
-            <span>Time</span>
-            <output>{time.toFixed(1)} s</output>
-          </div>
-        </div>
-      )}
-      <Actions>
-        <Button onClick={() => setPaused(!paused)}>{paused ? 'Play' : 'Pause'}</Button>
-        <Button onClick={restart}>Restart</Button>
-      </Actions>
-      <Segmented
-        label="Resolution"
-        value={stage.autoScale ? 'auto' : stage.scale === 1 ? 'full' : 'half'}
-        onChange={choice => stage.setScale(choice === 'auto' ? null : choice === 'full' ? 1 : 0.5)}
-        options={[
-          { value: 'auto', label: 'Auto' },
-          { value: 'full', label: '1x' },
-          { value: 'half', label: '0.5x' }
-        ]}
-      />
-      <Actions>
-        {!isFluid && <Button onClick={copyLink}>Copy link</Button>}
-        <Button onClick={() => choose(presetId)}>Reset</Button>
-      </Actions>
-      <p className="shader-note" role="status">
-        {note}
-      </p>
+        <TimeControl
+          seconds={secondsRef}
+          running={running}
+          version={timeSet}
+          onScrub={isFluid ? undefined : seconds => seek(seconds, false)}
+        />
+        <Actions>
+          <Button className="shader-pause" onClick={() => setPaused(!paused)}>
+            {paused ? 'Play' : 'Pause'}
+          </Button>
+          <Button
+            onClick={() => {
+              seek(0, true)
+              setTimeSet(count => count + 1)
+            }}>
+            Restart
+          </Button>
+        </Actions>
+        <Segmented
+          label="Resolution"
+          value={stage.autoScale ? 'auto' : stage.scale === 1 ? 'full' : 'half'}
+          onChange={choice => setScale(choice === 'auto' ? null : choice === 'full' ? 1 : 0.5)}
+          options={[
+            { value: 'auto', label: 'Auto' },
+            { value: 'full', label: 'Full' },
+            { value: 'half', label: 'Half' }
+          ]}
+        />
+        <Actions>
+          {!isFluid && (
+            <Button className="shader-copy" onClick={copyLink}>
+              {copied ? 'Link copied' : 'Copy link'}
+            </Button>
+          )}
+          <Button onClick={reset}>Reset</Button>
+        </Actions>
+        <p className="shader-note" role="status">
+          {note}
+        </p>
+      </div>
     </>
   )
 
-  const rows: LedgerRow[] = [
-    { key: 'Frame', value: stage.frameMs ? `${stage.frameMs.toFixed(1)} ms` : 'measuring' },
-    {
-      key: 'Resolution',
-      value: `${stage.size.width} x ${stage.size.height} at ${stage.size.ratio.toFixed(1)}x`
-    }
-  ]
-  if (compile?.ok) rows.push({ key: 'Compiled', value: `in ${compile.ms.toFixed(compile.ms < 10 ? 1 : 0)} ms` })
-  else if (compile) rows.push({ key: 'Compiled', value: 'failed, running last good version', signal: 'change' })
-
   return (
     <>
-      <Stage>
+      <Stage className="shader-stage">
         <canvas
           ref={node => {
             canvasRef.current = node
             stage.ref(node)
           }}
-          className="demo-canvas"
-          aria-label={edited ? 'Your shader, drawn from the source in the editor.' : `${preset.name}. ${preset.description}`}
+          className="demo-canvas shader-canvas"
+          data-switching={switching ? 'true' : undefined}
+          role="img"
+          aria-label={
+            preset ? `${preset.name}. ${preset.description}` : 'A shader drawn from the source in the editor.'
+          }
         />
         {!phone && (
           <aside
@@ -615,87 +603,15 @@ export function ShaderPlayground() {
           }>
           {rail}
         </Rail>
-        <Ledger rows={rows} />
+        <Readouts
+          frameMs={stage.frameMs}
+          size={stage.size}
+          compiled={stage.contextLost ? { state: 'lost' } : compiled}
+          running={running}
+          timer={timerRef}
+        />
       </Stage>
       <ShaderNotes presets={available} runnable />
     </>
-  )
-}
-
-function ShaderNotes({ presets, runnable }: { presets: Preset[]; runnable: boolean }) {
-  const fluid = presets.some(item => item.id === FLUID)
-  return (
-    <Notes slug="shader">
-      <NotesSection title="What you are looking at">
-        <p>
-          A fragment shader: a small program that runs once for every pixel, every frame, and returns that
-          pixel&rsquo;s colour.{' '}
-          {runnable ? (
-            <>
-              <span className="shader-wide">The source is on the left.</span>
-              <span className="shader-narrow">The source is under the Source tab.</span> Change it.
-            </>
-          ) : (
-            'The source above is one of them.'
-          )}
-        </p>
-        <p>The list holds {presets.length} to start from:</p>
-        <ul className="shader-list">
-          {presets.map(item => (
-            <li key={item.id}>
-              <span className="demo-key">{item.name}</span> {item.description}
-            </li>
-          ))}
-        </ul>
-      </NotesSection>
-      <NotesSection title="How it works">
-        <p>
-          Every shader here defines one function, <code>mainImage(out vec4 fragColor, in vec2 fragCoord)</code>. It
-          is handed <code>fragCoord</code>, the pixel&rsquo;s position counted in pixels from the bottom left corner,
-          and writes that pixel&rsquo;s colour to <code>fragColor</code>. The page adds a few lines above your text to
-          declare the inputs and a few below to call <code>mainImage</code>, then gives the whole to your graphics
-          card&rsquo;s compiler.
-        </p>
-        <p>
-          Four inputs are always there. <code>iResolution</code> is the size of the canvas in pixels,{' '}
-          <code>iTime</code> is the seconds the shader has been running, <code>iFrame</code> counts the frames drawn,
-          and <code>iMouse</code> is the pointer: <code>xy</code> is where it is while pressed and <code>zw</code> is
-          where the press began. These are the names Shadertoy uses, so a shader pasted from there runs here as long
-          as it is a single pass and reads no textures.
-        </p>
-        <p>
-          A uniform followed by a comment becomes a control. <code>{'uniform float drift; // @slider 0 2 0.4'}</code>{' '}
-          makes a slider from 0 to 2 that starts at 0.4. <code>{'// @color 0.82 0.82 0.82'}</code> after a{' '}
-          <code>vec3</code> makes a colour picker, and <code>{'// @toggle false'}</code> after a <code>bool</code> makes a
-          switch. A uniform without such a comment gets no control.
-        </p>
-        <p>
-          The page compiles 150 ms after you stop typing. If the compiler rejects the text, its message appears under
-          the editor, the line it names is underlined, and the canvas goes on running the last version that compiled.
-        </p>
-        <p>
-          Copy link compresses the source and puts it in the address, after the #. Nothing is sent to a server: the
-          link is the shader. A link holds up to 8 KB once compressed.
-        </p>
-        {fluid && (
-          <p>
-            Fluid is the exception. Its picture is not worked out from nothing each frame: the fluid&rsquo;s velocity
-            and the dye in it are kept in textures on the graphics card and carried forward by seven passes. They
-            move the velocity along itself, add the pointer&rsquo;s push, measure the divergence, solve for pressure
-            in 20 Jacobi iterations, subtract the pressure&rsquo;s slope, move the dye, and draw it. The editor shows
-            that last pass, and its sliders reach into the others.
-          </p>
-        )}
-      </NotesSection>
-      <NotesSource
-        files={[
-          'src/components/demo/shader/ShaderPlayground.tsx',
-          'src/components/demo/shader/Editor.tsx',
-          'src/components/demo/shader/FluidSim.ts',
-          'src/lib/shader-source.ts',
-          ...PRESETS.map(item => item.file)
-        ]}
-      />
-    </Notes>
   )
 }

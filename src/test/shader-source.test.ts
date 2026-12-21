@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { SHARE_LIMIT, decodeShare, encodeShare, parseControls, translateErrors, wrapSource } from '../lib/shader-source'
+import { SHARE_LIMIT, bakeControls, decodeShare, encodeShare, parseControls, translateErrors, wrapSource } from '../lib/shader-source'
 import sample from './fixtures/shadertoy-sample.glsl'
 
 describe('shader-source', () => {
@@ -22,7 +22,7 @@ describe('shader-source', () => {
     expect(translateErrors(`Shader compilation failed: ${log}`, sample)).toEqual([
       { line: original, message: "'lenght' : no matching overloaded function found" },
       // An error in the lines the page adds has no line of the visitor's to point at
-      { line: null, message: "'mainImage' : no matching overloaded function found" }
+      { line: null, message: 'the source needs a function void mainImage(out vec4 fragColor, in vec2 fragCoord).' }
     ])
     expect(translateErrors('Program linking failed: bad varyings\0', sample)).toEqual([
       { line: null, message: 'Program linking failed: bad varyings' }
@@ -43,6 +43,12 @@ describe('shader-source', () => {
       { kind: 'color', name: 'tint', default: [0.82, 0.5, 1] },
       { kind: 'toggle', name: 'invert', default: true }
     ])
+
+    // A shared source carries the values its controls were left at
+    const baked = bakeControls(source, { drift: 1.25, tint: [0, 0.5, 1], invert: false })
+    expect(parseControls(baked).map(control => control.default)).toEqual([1.25, [0, 0.5, 1], false])
+    expect(baked).toContain('uniform float drift;  // @slider 0 2 1.25\n')
+    expect(bakeControls(source, {})).toBe(source)
   })
 
   it('ignores malformed annotations without throwing', () => {
